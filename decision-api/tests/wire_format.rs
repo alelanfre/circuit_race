@@ -27,6 +27,7 @@ async fn start_api() -> (String, tokio::task::JoinHandle<()>) {
     let addr = listener.local_addr().unwrap();
     let (router, _, _) = decision_api::app_with_config(decision_api::AppConfig {
         token: Some(WIRE_TOKEN.into()),
+        ..decision_api::AppConfig::default()
     });
     let server = tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();

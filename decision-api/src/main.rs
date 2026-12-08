@@ -16,8 +16,16 @@
 //! [`decision_api::MIN_TOKEN_BYTES`] bytes refuses to start instead of
 //! silently running with a guessable secret. The token is never logged;
 //! only "enabled" or "disabled" is.
+//!
+//! Optional session log: when `DECISION_API_SESSION_LOG` names a path,
+//! every decision is appended to it as one JSON Lines record for offline
+//! tuning and replay (`session-replay` binary). Unset or blank disables it
+//! (no file created). Fail-open: if the path cannot be opened the server
+//! logs an error and runs without recording, because the log is a tuning
+//! aid, not part of the safety path.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use decision_api::strategist::{self, StrategistConfig};
 
@@ -65,6 +73,27 @@ fn token_from_env(raw: Option<String>) -> Result<Option<String>, String> {
     Ok(token)
 }
 
+/// Opens the session log named by the raw env value. `None` (unset or
+/// blank) disables it. A path that cannot be opened is an error log and
+/// `None`, not a startup failure: see the module docs (fail-open).
+fn session_log_from_env(raw: Option<String>) -> Option<Arc<decision_api::SessionLog>> {
+    let path = raw.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty())?;
+    match decision_api::SessionLog::open(&path) {
+        Ok(log) => {
+            tracing::info!(path = %path, "session log enabled");
+            Some(Arc::new(log))
+        }
+        Err(err) => {
+            tracing::error!(
+                %err,
+                path = %path,
+                "cannot open session log; continuing without recording"
+            );
+            None
+        }
+    }
+}
+
 /// Resolves when Ctrl+C is pressed, so `axum::serve` can finish in-flight requests.
 ///
 /// If the signal handler cannot be installed, the server keeps running and this
@@ -98,8 +127,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         tracing::info!("car token check disabled ({TOKEN_ENV} not set)");
     }
+    let session_log = session_log_from_env(std::env::var(decision_api::SESSION_LOG_ENV).ok());
+    if session_log.is_none() {
+        tracing::info!(
+            "session log disabled ({} not set or not openable)",
+            decision_api::SESSION_LOG_ENV
+        );
+    }
     let (router, params, telemetry) =
-        decision_api::app_with_config(decision_api::AppConfig { token });
+        decision_api::app_with_config(decision_api::AppConfig { token, session_log });
     match StrategistConfig::from_env() {
         Some(cfg) => {
             tracing::info!(model = %cfg.model, period = ?cfg.period, "LLM strategist enabled");
@@ -183,6 +219,22 @@ mod tests {
         // Exactly at the minimum is accepted.
         let at_min = "x".repeat(decision_api::MIN_TOKEN_BYTES);
         assert_eq!(token_from_env(Some(at_min.clone())), Ok(Some(at_min)));
+    }
+
+    #[test]
+    fn blank_session_log_env_disables_the_log() {
+        assert!(session_log_from_env(None).is_none());
+        assert!(session_log_from_env(Some(String::new())).is_none());
+        assert!(session_log_from_env(Some("   ".into())).is_none());
+    }
+
+    #[test]
+    fn unopenable_session_log_path_is_fail_open() {
+        // Parent directory does not exist: no log, but no startup failure.
+        let path = std::env::temp_dir()
+            .join("circuit-race-no-such-dir-xyz")
+            .join("session.jsonl");
+        assert!(session_log_from_env(Some(path.display().to_string())).is_none());
     }
 
     #[test]

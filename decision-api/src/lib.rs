@@ -42,6 +42,11 @@
 //! optional [`strategist`] changes them) and every decision is recorded in a
 //! shared [`SharedTelemetry`] window. Handlers copy the parameters out and
 //! release the lock at once, so the 20 Hz path never waits on the strategist.
+//!
+//! Optional session log: when [`AppConfig::session_log`] is set (from
+//! `DECISION_API_SESSION_LOG` in the binary), every decision is also
+//! appended as one JSON Lines record for offline tuning and replay
+//! ([`session_log`]). It is fail-open and never records the token.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -63,11 +68,14 @@ use circuit_race_core::protocol::{
 };
 
 pub mod policy;
+pub mod session_log;
 pub mod strategist;
 pub mod telemetry;
 
 use policy::PolicyParams;
 use telemetry::Telemetry;
+
+pub use session_log::{SessionLog, SESSION_LOG_ENV};
 
 /// Policy parameters shared between the router and the strategist.
 pub type SharedParams = Arc<RwLock<PolicyParams>>;
@@ -159,6 +167,7 @@ struct AppState {
     streaks: Arc<Mutex<Streaks>>,
     params: SharedParams,
     telemetry: SharedTelemetry,
+    session_log: Option<Arc<SessionLog>>,
 }
 
 /// Router options.
@@ -169,6 +178,10 @@ pub struct AppConfig {
     /// shared secret for all cars; use at least [`MIN_TOKEN_BYTES`] bytes
     /// (the binary enforces this for `DECISION_API_TOKEN`).
     pub token: Option<String>,
+    /// Session log: when `Some`, every decision is appended to it as one
+    /// JSON Lines record (fail-open, token never recorded). `None` (the
+    /// default) creates no file and changes nothing.
+    pub session_log: Option<Arc<SessionLog>>,
 }
 
 impl std::fmt::Debug for AppConfig {
@@ -176,6 +189,13 @@ impl std::fmt::Debug for AppConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AppConfig")
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field(
+                "session_log",
+                &self
+                    .session_log
+                    .as_ref()
+                    .and_then(|log| log.path().map(|p| p.display().to_string())),
+            )
             .finish()
     }
 }
@@ -201,6 +221,7 @@ pub fn app_with_config(config: AppConfig) -> (Router, SharedParams, SharedTeleme
         streaks: Arc::new(Mutex::new(Streaks::new())),
         params: Arc::clone(&params),
         telemetry: Arc::clone(&telemetry),
+        session_log: config.session_log,
     };
     let mut decide_route = post(decide);
     if let Some(token) = config.token {
@@ -376,6 +397,10 @@ async fn decide(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .record(&state, &cmd);
+    if let Some(log) = &app.session_log {
+        // Fail-open: a log error never changes the answer (see session_log).
+        log.record(&state, &cmd, &params, streak);
+    }
     tracing::debug!(
         seq = state.seq,
         line_position = ?state.line_position,
@@ -419,6 +444,7 @@ mod tests {
     fn app_config_debug_redacts_token() {
         let cfg = AppConfig {
             token: Some("s3cret-value".into()),
+            ..AppConfig::default()
         };
         let shown = format!("{cfg:?}");
         assert!(!shown.contains("s3cret"), "{shown}");

@@ -436,6 +436,7 @@ const TEST_TOKEN: &str = "test-token-1234567890";
 fn app_with_token() -> axum::Router {
     decision_api::app_with_config(decision_api::AppConfig {
         token: Some(TEST_TOKEN.into()),
+        ..decision_api::AppConfig::default()
     })
     .0
 }
