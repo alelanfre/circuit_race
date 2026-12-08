@@ -11,11 +11,9 @@ mod hal_adapters;
 mod pins;
 
 use agent_client::{AgentClient, LocalStubAgent};
-use circuit_race_core::control::{
-    ControlInputs, Controller, ControllerConfig, BROWNOUT_MV, CONTROL_PERIOD_MS,
-};
-use circuit_race_core::input_map::DEBOUNCE_MS;
+use circuit_race_core::control::{ControlInputs, Controller, ControllerConfig, CONTROL_PERIOD_MS};
 use circuit_race_core::line::MAX_SENSORS;
+use circuit_race_core::start_refusal::{RefusalInputs, StartRefusalReporter};
 use circuit_race_core::state::RunState;
 use circuit_race_core::traits::{BatteryMonitor, Clock, InputPin, LineSensor, MotorOutput};
 use esp_backtrace as _;
@@ -69,8 +67,8 @@ fn main() -> ! {
     let clock = SystemClock;
     let mut agent = LocalStubAgent;
 
-    let mut controller =
-        Controller::new(ControllerConfig::new(motor.max_duty(), ir.sensor_count()));
+    let cfg = ControllerConfig::new(motor.max_duty(), ir.sensor_count());
+    let mut controller = Controller::new(cfg);
     println!(
         "circuit-race firmware {} booted: IDLE, duty 0",
         env!("CARGO_PKG_VERSION")
@@ -83,13 +81,8 @@ fn main() -> ! {
     // Cycles that overran their 50 ms slot (wrapping, reported once per second).
     let mut overruns: u32 = 0;
     let mut prev_state = controller.state();
-    // Since when the button has been LOW (None = released) and whether this
-    // press was already reported, to log a START refused for calibration once
-    // per debounced press, not on bounces or noise.
-    let mut button_low_since: Option<u64> = None;
-    let mut refusal_reported = false;
-    // A press that began while RUNNING is a STOP, never a refused START.
-    let mut press_from_running = false;
+    // One log reason per refused START press (see core::start_refusal).
+    let mut refusal = StartRefusalReporter::new(cfg.debounce_ms);
     // Armed last: init failures above park in `halt()` with the motor never
     // enabled and are not reset-looped.
     let mut wdt = arm_motor_watchdog(board.timg0);
@@ -113,34 +106,15 @@ fn main() -> ! {
         if let Some(ev) = out.event {
             println!("event {:?} -> {:?}", ev, out.state);
         }
-        // The core refuses START silently (event None) until every IR sensor
-        // has seen line and background, and while a measured battery is below
-        // BROWNOUT_MV; say why once per press held for at least DEBOUNCE_MS
-        // (the same time the core needs to accept a START).
-        if button_low {
-            if button_low_since.is_none() {
-                press_from_running = prev_state == RunState::Running;
-            }
-            let since = *button_low_since.get_or_insert(now_ms);
-            let reason = if !controller.calibration().is_valid() {
-                Some("calibration not valid, sweep the sensors over line and background")
-            } else if battery_mv.is_some_and(|mv| mv < BROWNOUT_MV) {
-                Some("battery low")
-            } else {
-                None
-            };
-            if let Some(reason) = reason.filter(|_| {
-                !refusal_reported
-                    && !press_from_running
-                    && now_ms.saturating_sub(since) >= DEBOUNCE_MS
-                    && out.state != RunState::Running
-            }) {
-                refusal_reported = true;
-                println!("START refused: {}", reason);
-            }
-        } else {
-            button_low_since = None;
-            refusal_reported = false;
+        if let Some(reason) = refusal.update(&RefusalInputs {
+            now_ms,
+            button_low,
+            was_running: prev_state == RunState::Running,
+            is_running: out.state == RunState::Running,
+            calibration_valid: controller.calibration().is_valid(),
+            battery_low: battery_mv.is_some_and(|mv| mv < cfg.brownout_mv),
+        }) {
+            println!("START refused: {}", reason.message());
         }
         if out.state != prev_state {
             println!(

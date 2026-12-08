@@ -14,6 +14,7 @@
 //! - [`motor`]: speed (0..=1000) to PWM duty conversion.
 //! - [`protocol`]: wire types exchanged with the Decision API (JSON).
 //! - [`control`]: the main-loop body minus hardware.
+//! - [`start_refusal`]: one log reason per refused START press.
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 #![forbid(unsafe_code)]
 
@@ -22,6 +23,7 @@ pub mod input_map;
 pub mod line;
 pub mod motor;
 pub mod protocol;
+pub mod start_refusal;
 pub mod state;
 pub mod traits;
 pub mod watchdog;
