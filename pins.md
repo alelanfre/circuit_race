@@ -17,10 +17,12 @@ Board: ESP32-S3 (rev v0.2, 8 MB flash, CP210x USB-UART bridge on UART0).
 | 1 | IR sensor far left (5-sensor bumper) | ADC1_CH0 | reserved | Added when the bumper grows from 3 to 5 sensors. | (none yet) |
 | 2 | IR sensor far right (5-sensor bumper) | ADC1_CH1 | reserved | Same as above. | (none yet) |
 | 7 | Logic battery sense via 2:1 divider | ADC1_CH6, 11 dB, curve calibration | reserved (code ready) | Read by `AnalogInputs` (same ADC1 driver as the IR sensors) only when `BATTERY_SENSE_FITTED = true`; while `false` the pin is never configured, because a floating ADC pin reads garbage. Readings outside 2500..=4500 mV report "unknown". | `BATTERY_SENSE_GPIO` |
-| 10 | Spare analog input | ADC1_CH9 | spare | Unassigned. | (none) |
+| 10 | Spare analog input | ADC1_CH9 | spare | Unassigned, but reserved in code so nothing takes it silently. | `SPARE_ADC_GPIO` |
 | 8 | I2C0 SDA, SSD1306 OLED | I2C0, 400 kHz, internal pull-up | feature `oled` | Untouched without the feature. See [DISPLAY.md](DISPLAY.md). | `OLED_SDA_GPIO` |
 | 9 | I2C0 SCL, SSD1306 OLED | I2C0, 400 kHz, internal pull-up | feature `oled` | Same as above. OLED address `OLED_I2C_ADDR = 0x3C`. | `OLED_SCL_GPIO` |
 | 48 | Onboard WS2812 RGB LED | Output | reserved, not driven | Possible status LED later. | `STATUS_LED_GPIO` |
+| 43 | UART0 TX (U0TXD) to CP210x | Output, UART0 | used (logs/flashing) | esp-println log output; never wire anything else to it. | (none) |
+| 44 | UART0 RX (U0RXD) from CP210x | Input, UART0 | used only with `serial-agent` | Receives `C {Command}` lines from the PC serial bridge over the CP210x link; in other builds it is not taken. Never wire anything else to it. | `UART0_RX_GPIO` |
 
 Sensor count in v0: `IR_SENSOR_COUNT = 3`, `IR_GPIOS = [4, 5, 6]` (left to right).
 
@@ -49,7 +51,7 @@ The WiFi build uses no extra GPIO. These peripherals are taken in `firmware/src/
 | 19, 20 | Native USB D- / D+. |
 | 26-37 | Internal flash and PSRAM. |
 | 39-42 | JTAG. |
-| 43, 44 | UART0 TX/RX: CP210x bridge used for logs and flashing. |
+| 43, 44 | UART0 TX/RX: CP210x bridge used for logs and flashing. Not free for wiring; the only firmware use is GPIO44 as UART0 RX in the `serial-agent` build (see Assigned pins). |
 
 ## ADC1-only rule
 
@@ -69,4 +71,4 @@ All analog inputs use ADC1 (GPIO1-10). ADC2 cannot be read while WiFi is active,
 - DRV8833 VM comes from the motor battery.
 - Motor battery, logic battery and ESP32 GND must share a common ground. This is mandatory.
 - Button between GPIO13 and GND (no external resistor, the internal pull-up is used).
-- Never wire anything to the avoided pins above.
+- Never wire anything to the avoided pins above (GPIO43/44 stay connected only to the onboard CP210x).

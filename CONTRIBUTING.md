@@ -10,9 +10,10 @@ Upstream names only; install them yourself.
 
 ## Repository layout
 
-- `Cargo.toml` (root): workspace with members `crates/core` and `decision-api`.
+- `Cargo.toml` (root): workspace with members `crates/core`, `decision-api` and `tools/serial-bridge`.
 - `crates/core` (`circuit-race-core`): `no_std`, zero-heap, host-testable logic (state machine, watchdog, line, protocol, controller).
-- `decision-api`: axum server, the "brain" (rule-based policy for now).
+- `decision-api`: axum server, the "brain" (rule-based policy, optional LLM strategist, optional shared-token auth via `DECISION_API_TOKEN`).
+- `tools/serial-bridge`: relays car states/commands between USB serial and the Decision API for bench runs without WiFi.
 - `firmware/`: excluded from the workspace. Own `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` and `.cargo/config.toml` targeting `xtensa-esp32s3-none-elf`.
 
 See [SOFTWARE.md](SOFTWARE.md) for architecture and [pins.md](pins.md) for wiring.
@@ -33,7 +34,7 @@ rustup target add thumbv7em-none-eabihf
 cargo build -p circuit-race-core --target thumbv7em-none-eabihf
 ```
 
-CI (`.github/workflows/ci.yml`) runs these host checks with `--locked`, plus a firmware job on esp toolchain `1.97.0.0`.
+CI (`.github/workflows/ci.yml`) runs these host checks with `--locked`, plus a firmware job on esp toolchain `1.97.0.0` that lints and builds the default, `serial-agent` and `wifi-agent` variants (examples included for the default and WiFi builds). The WiFi build is checked only and never uploaded; CI verifies the uploaded artifact is the default build by checking it contains no WiFi-only log strings.
 
 ## Firmware build
 
@@ -74,13 +75,14 @@ cargo run -p decision-api
 ```
 
 - Bind address from env `DECISION_API_ADDR` (default `127.0.0.1:8080`).
-- The default is loopback only. To let the car reach the API over WiFi, set `DECISION_API_ADDR=0.0.0.0:8080`. The API has no authentication: use it only on a trusted LAN.
+- The default is loopback only. To let the car reach the API over WiFi, set `DECISION_API_ADDR=0.0.0.0:8080` and `DECISION_API_TOKEN` (at least 16 bytes; the server refuses to start with a shorter one) to the same value as `CAR_TOKEN` in the firmware. It is one shared secret over plain HTTP, so use it only on a trusted LAN; see SOFTWARE.md, "WiFi agent".
 - Log level via `RUST_LOG` (default `info`).
-- Optional LLM strategist: set `OPENROUTER_API_KEY` (and optionally `OPENROUTER_MODEL`, default `perplexity/sonar`) to let an LLM retune the policy every 5 s within fixed safety limits; unset, the API runs the default policy. See `decision-api/.env.example` and SOFTWARE.md, "LLM strategist (OpenRouter)". Keep the key in your shell or an untracked `.env`.
+- Optional LLM strategist: set `OPENROUTER_API_KEY` (and optionally `OPENROUTER_MODEL`, default `perplexity/sonar`) to let an LLM retune the policy every 5 s within fixed safety limits; `OPENROUTER_STRATEGIST=decisions` selects the opt-in alpha Decisions backend instead of chat (see SOFTWARE.md); unset, the API runs the default policy. See `decision-api/.env.example` and SOFTWARE.md, "LLM strategist (OpenRouter)". Keep the key in your shell or an untracked `.env`.
+- Optional session log: set `DECISION_API_SESSION_LOG` to a path to append one JSON Lines record per decision (never the token); unset, no file is created. Summarize a log offline with `cargo run -p decision-api --bin session-replay -- session.jsonl`. See SOFTWARE.md, "Session log and replay".
 - `GET /health` returns `ok`.
 - `POST /v1/decide` takes a car state and returns a command.
 
-Policy (`decision-api/src/policy.rs`): `|line_position| <= 250` gives speed 800, off-center gives 400, line lost (`null`) gives 0; after `LOST_LINE_STOP_AFTER` (3) consecutive RUNNING snapshots without the line it adds the STOP flag (the car goes to STOPPED and needs a physical START). The count is kept per `car_id` and only snapshots with a newer `seq` count (retries and late snapshots are ignored); see SOFTWARE.md for the reboot and 64-client rules.
+Policy (`decision-api/src/policy.rs`): continuous in the line position. `|line_position| <= 250` gives speed 800, then the speed falls linearly to 400 at `|line_position| = 1000` (625 gives 600, 900 gives 453), minus a derivative penalty while the line is moving away from the center (`derivative_gain` 100 per 1000 position units/s, floored at 400; returning is never penalized). Line lost (`null`) gives 0; after `LOST_LINE_STOP_AFTER` (3) consecutive RUNNING snapshots without the line it adds the STOP flag (the car goes to STOPPED and needs a physical START). The count and the derivative history are kept per `car_id` and only snapshots with a newer `seq` count (retries and late snapshots are ignored); see SOFTWARE.md, "Driving policy", for the formula, the reboot and 64-client rules.
 
 bash (Linux, macOS, Git Bash):
 
@@ -97,6 +99,17 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/v1/decide -ContentType
 ```
 
 Expected response: `{"seq":42,"speed":800,"flags":0}` (position -250 is inside the center band).
+
+## Licensing of contributions
+
+Circuit Race is GPL-3.0-only, with the additional permission in
+[LICENSE-EXCEPTION.md](LICENSE-EXCEPTION.md) (GPL section 7) that allows
+conveying a `wifi-agent` build linked with Espressif's binary-only Wi-Fi
+libraries. By contributing, you agree that your contribution is licensed
+under GPL-3.0-only and that the same additional permission applies to it;
+without that, a combined WiFi firmware containing your code could not be
+conveyed. If you cannot grant this, say so in the pull request before the
+code is merged.
 
 ## Secrets
 

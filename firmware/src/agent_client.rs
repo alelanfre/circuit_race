@@ -116,6 +116,7 @@ impl LocalStubAgent {
 #[cfg(feature = "serial-agent")]
 mod serial {
     use super::AgentClient;
+    use circuit_race_core::control::MAX_CMD_AGE;
     use circuit_race_core::protocol::{
         decode_command, encode_state, CarState, Command, MAX_COMMAND_JSON_LEN, MAX_STATE_JSON_LEN,
     };
@@ -137,7 +138,11 @@ mod serial {
         /// The current line overflowed `LINE_MAX`: drop it up to `\n`.
         discarding: bool,
         latest: Option<Command>,
-        /// Valid `C` lines decoded since boot.
+        /// `seq` of the newest state handed to [`AgentClient::send`]; a
+        /// command is accepted only as a recent echo of a sent state.
+        last_sent_seq: Option<u32>,
+        /// Valid `C` lines decoded since boot (including ones suppressed
+        /// by the STOP latch below).
         received: u32,
         /// Received lines that were not valid commands.
         bad_lines: u32,
@@ -157,9 +162,29 @@ mod serial {
                 len: 0,
                 discarding: false,
                 latest: None,
+                last_sent_seq: None,
                 received: 0,
                 bad_lines: 0,
             })
+        }
+
+        /// `true` if `cmd` echoes a state this agent actually sent,
+        /// recently: a speed at most [`MAX_CMD_AGE`] cycles behind the
+        /// newest sent state (the core's own age bound, applied here so a
+        /// backed-up bridge cannot keep the watchdog fresh with stale
+        /// speeds). A STOP is exempt from the age bound, like in the
+        /// core, but must not answer a state from the future. Before the
+        /// first `send` nothing can be verified, so nothing is accepted.
+        fn echo_recent(&self, cmd: &Command) -> bool {
+            let Some(last_sent) = self.last_sent_seq else {
+                return false;
+            };
+            let age = last_sent.wrapping_sub(cmd.seq);
+            if cmd.is_stop() {
+                age <= u32::MAX / 2
+            } else {
+                age <= MAX_CMD_AGE
+            }
         }
 
         fn end_line(&mut self) {
@@ -167,10 +192,25 @@ mod serial {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             if let Some(json) = line.strip_prefix(b"C ") {
                 match decode_command(json) {
-                    Ok(cmd) => {
-                        self.latest = Some(cmd);
+                    Ok(cmd) if self.echo_recent(&cmd) => {
                         self.received = self.received.wrapping_add(1);
+                        // STOP latch: a pending STOP is never overwritten
+                        // by a speed command drained in the same poll,
+                        // however new its seq. `poll` takes `latest`
+                        // every cycle, so the latch holds for less than
+                        // one cycle and cannot block a later restart.
+                        // Otherwise the newer seq wins (a STOP always
+                        // wins: the core honors it out of order).
+                        let keep_pending = match self.latest {
+                            Some(pending) if pending.is_stop() && !cmd.is_stop() => true,
+                            Some(pending) if !cmd.is_stop() => !seq_newer(cmd.seq, pending.seq),
+                            _ => false,
+                        };
+                        if !keep_pending {
+                            self.latest = Some(cmd);
+                        }
                     }
+                    Ok(_) => self.bad_lines = self.bad_lines.wrapping_add(1),
                     Err(_) => self.bad_lines = self.bad_lines.wrapping_add(1),
                 }
             } else if !line.is_empty() {
@@ -198,8 +238,16 @@ mod serial {
         }
     }
 
+    /// `true` if `seq` is newer than `than` in wrapping serial-number
+    /// arithmetic (forward distance `1..=2^31 - 1`, like the core).
+    fn seq_newer(seq: u32, than: u32) -> bool {
+        let distance = seq.wrapping_sub(than);
+        distance != 0 && distance <= u32::MAX / 2
+    }
+
     impl AgentClient for SerialAgent<'_> {
         fn send(&mut self, state: &CarState) {
+            self.last_sent_seq = Some(state.seq);
             let mut buf = [0u8; MAX_STATE_JSON_LEN];
             if let Ok(n) = encode_state(state, &mut buf) {
                 // serde-json-core output is ASCII JSON.

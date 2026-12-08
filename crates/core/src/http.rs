@@ -19,7 +19,8 @@ pub const DECIDE_PATH: &str = "/v1/decide";
 pub enum HttpError {
     /// Output buffer too small for the request.
     BufferFull,
-    /// A header value (host or token) contains CR, LF or is empty.
+    /// A header value (host or token) contains CR, LF, a space or a tab,
+    /// or is empty.
     InvalidHeaderValue,
     /// The response is not valid HTTP/1.x, has no `Content-Length`, or has
     /// bytes after the declared body.
@@ -43,8 +44,15 @@ pub struct Response {
 
 impl Response {
     /// The body bytes inside `buf` (the buffer passed to [`parse_response`]).
+    /// A buffer that does not contain the whole body (the wrong buffer, or
+    /// a truncated one) yields an empty slice instead of panicking: the
+    /// caller then fails to decode a command and the watchdog handles it,
+    /// which is the safe side on the car.
     pub fn body<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
-        &buf[self.body_start..self.body_start + self.body_len]
+        self.body_start
+            .checked_add(self.body_len)
+            .and_then(|end| buf.get(self.body_start..end))
+            .unwrap_or(&[])
     }
 }
 
@@ -64,9 +72,15 @@ impl Write for SliceWriter<'_> {
     }
 }
 
-/// `true` if `value` can be sent as a header value as-is.
+/// `true` if `value` can be sent as a header value as-is. Spaces and tabs
+/// are rejected too: neither a host nor a bearer token contains them, and
+/// one smuggled in through build-time settings would at best break the
+/// header framing (a token with a space is not the token the API expects).
 fn valid_header_value(value: &str) -> bool {
-    !value.is_empty() && !value.bytes().any(|b| b == b'\r' || b == b'\n')
+    !value.is_empty()
+        && !value
+            .bytes()
+            .any(|b| matches!(b, b'\r' | b'\n' | b' ' | b'\t'))
 }
 
 /// Write `POST /v1/decide` with a JSON `body` into `out`; returns the length.
@@ -162,7 +176,8 @@ pub fn parse_response(buf: &[u8]) -> Result<Option<Response>, HttpError> {
         .ok_or(HttpError::Malformed)?;
 
     let mut content_length = None;
-    let mut close = http10;
+    let mut close_seen = false;
+    let mut keep_alive_seen = false;
     for line in lines {
         let colon = line
             .iter()
@@ -178,14 +193,22 @@ pub fn parse_response(buf: &[u8]) -> Result<Option<Response>, HttpError> {
         } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
             return Err(HttpError::Unsupported);
         } else if name.eq_ignore_ascii_case(b"connection") {
-            if value.eq_ignore_ascii_case(b"close") {
-                close = true;
-            } else if value.eq_ignore_ascii_case(b"keep-alive") {
-                close = false;
+            // The value is a comma-separated token list (e.g.
+            // "keep-alive, close"); `close` always wins, it is the safe side.
+            for token in value.split(|&b| b == b',') {
+                let token = trim(token);
+                if token.eq_ignore_ascii_case(b"close") {
+                    close_seen = true;
+                } else if token.eq_ignore_ascii_case(b"keep-alive") {
+                    keep_alive_seen = true;
+                }
             }
         }
     }
 
+    // HTTP/1.0 closes by default unless keep-alive was explicit; an
+    // explicit close always wins over keep-alive.
+    let close = close_seen || (http10 && !keep_alive_seen);
     let body_len = content_length.ok_or(HttpError::Malformed)?;
     let body_start = head_len + 4;
     let total = body_start + body_len;
@@ -247,6 +270,44 @@ mod tests {
     }
 
     #[test]
+    fn request_rejects_spaces_and_tabs_in_host_and_token() {
+        let mut buf = [0u8; 512];
+        for (host, token) in [
+            ("192.168.1.10: 8080", None),
+            (" host", None),
+            ("ho\tst", None),
+            ("h", Some("tok en")),
+            ("h", Some("token ")),
+            ("h", Some("\ttoken")),
+        ] {
+            assert_eq!(
+                write_decide_request(&mut buf, host, token, b"{}"),
+                Err(HttpError::InvalidHeaderValue),
+                "host {host:?} token {token:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn body_with_wrong_buffer_is_empty_not_a_panic() {
+        let r = parse_response(OK_REPLY).unwrap().unwrap();
+        // Truncated / unrelated buffers, and a hand-built response whose
+        // range overflows: all empty, never a panic.
+        assert_eq!(r.body(&OK_REPLY[..10]), b"");
+        assert_eq!(r.body(b""), b"");
+        assert_eq!(r.body(b"short"), b"");
+        let bogus = Response {
+            status: 200,
+            body_start: usize::MAX,
+            body_len: 10,
+            close: false,
+        };
+        assert_eq!(bogus.body(OK_REPLY), b"");
+        // The right buffer still yields the body.
+        assert_eq!(r.body(OK_REPLY), b"{\"seq\":42,\"speed\":700,\"flags\":0}");
+    }
+
+    #[test]
     fn request_buffer_too_small() {
         let mut buf = [0u8; 40];
         assert_eq!(
@@ -291,6 +352,24 @@ mod tests {
         assert_eq!(r.status, 401);
         assert!(r.close);
         assert_eq!(r.body(buf), b"nope");
+    }
+
+    #[test]
+    fn connection_token_list_close_wins() {
+        for value in [
+            "keep-alive, close",
+            "close, keep-alive",
+            "Keep-Alive , Close",
+        ] {
+            let buf =
+                format!("HTTP/1.1 200 OK\r\nConnection: {value}\r\nContent-Length: 0\r\n\r\n");
+            assert!(
+                parse_response(buf.as_bytes()).unwrap().unwrap().close,
+                "{value}"
+            );
+        }
+        let buf = b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n";
+        assert!(!parse_response(buf).unwrap().unwrap().close);
     }
 
     #[test]
