@@ -5,7 +5,7 @@
 # rust-toolchain.toml. Build it from inside `firmware/`.
 [workspace]
 resolver = "2"
-members = ["crates/core", "decision-api"]
+members = ["crates/core", "decision-api", "tools/serial-bridge"]
 exclude = ["firmware"]
 
 [workspace.package]
