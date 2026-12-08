@@ -125,6 +125,14 @@ impl<'a> LedcMotor<'a> {
     }
 }
 
+/// Car identifier for the protocol (`CarState::car_id`): the last 4 bytes of
+/// the chip's factory MAC address (eFuse), unique per board.
+pub fn car_id_from_mac() -> u32 {
+    let mac = esp_hal::efuse::base_mac_address();
+    let b = mac.as_bytes();
+    u32::from_be_bytes([b[2], b[3], b[4], b[5]])
+}
+
 /// Time given to esp-println to push the rest of a panic message out of the
 /// UART TX FIFO (128 bytes, ~11 ms at 115200 baud) before the chip resets.
 /// Measured on the bench: without it the message was cut off.

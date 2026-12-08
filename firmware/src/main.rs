@@ -65,16 +65,17 @@ fn main() -> ! {
     let clock = SystemClock;
     let mut agent = LocalStubAgent::default();
 
-    let cfg = ControllerConfig::new(motor.max_duty(), ir.sensor_count());
+    let mut cfg = ControllerConfig::new(motor.max_duty(), ir.sensor_count());
+    cfg.car_id = hal_adapters::car_id_from_mac();
     let mut controller = Controller::new(cfg);
     println!(
-        "circuit-race firmware {} booted: IDLE, duty 0",
-        env!("CARGO_PKG_VERSION")
+        "circuit-race firmware {} booted: IDLE, duty 0, car_id {:08x}",
+        env!("CARGO_PKG_VERSION"),
+        cfg.car_id
     );
     log_pin_map();
 
     let mut raw = [0u16; MAX_SENSORS];
-    let mut pending = None;
     let mut cycle: u32 = 0;
     // Cycles that overran their 50 ms slot (wrapping, reported once per second).
     let mut overruns: u32 = 0;
@@ -94,10 +95,10 @@ fn main() -> ! {
             button_low,
             raw_sensors: &raw[..n],
             battery_mv,
-            command: pending.take(),
+            command: agent.poll(),
         });
         motor.set_duty(out.duty);
-        pending = agent.exchange(&out.car_state);
+        agent.send(&out.car_state);
 
         if let Some(ev) = out.event {
             println!("event {:?} -> {:?}", ev, out.state);
