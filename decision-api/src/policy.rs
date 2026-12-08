@@ -45,6 +45,15 @@ pub fn decide(state: &CarState, lost_streak: u16) -> Command {
     // AND the STOP flag, so the car leaves RUNNING and needs a physical START.
     // Speed 0 alone would keep it RUNNING and let it drive off by itself as
     // soon as the line reappears (e.g. when put back on the track).
+    // Sensors not calibrated: the car refuses START anyway; answer a plain 0
+    // (no STOP) so an IDLE car is not pushed into STOPPED.
+    if !state.calibrated {
+        return Command {
+            seq: state.seq,
+            speed: 0,
+            flags: 0,
+        };
+    }
     let (speed, flags) = match state.line_position {
         Some(p) if p.unsigned_abs() <= CENTER_BAND.unsigned_abs() => (FAST_SPEED, 0),
         Some(_) => (SLOW_SPEED, 0),
@@ -66,6 +75,7 @@ mod tests {
     fn at(line_position: Option<i16>) -> CarState {
         CarState {
             line_position,
+            calibrated: true,
             ..CarState::default()
         }
     }
@@ -75,8 +85,20 @@ mod tests {
         CarState {
             seq,
             line_position: Some(0),
+            calibrated: true,
             ..CarState::default()
         }
+    }
+
+    #[test]
+    fn uncalibrated_car_gets_zero_without_stop() {
+        let state = CarState {
+            line_position: None,
+            calibrated: false,
+            ..CarState::default()
+        };
+        let cmd = decide(&state, LOST_LINE_STOP_AFTER);
+        assert_eq!((cmd.speed, cmd.flags), (0, 0));
     }
 
     #[test]

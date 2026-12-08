@@ -24,25 +24,21 @@
 //! requests per second do not flood the log.
 //!
 //! Line-lost streak: the router keeps one counter of consecutive RUNNING
-//! snapshots without the line per client IP address (one car per IP), reset
-//! when the line is seen or the car is not RUNNING. The server must be run
-//! with `into_make_service_with_connect_info::<SocketAddr>()` (see main.rs);
-//! without it every client shares one counter. See [`policy::LOST_LINE_STOP_AFTER`].
+//! snapshots without the line per `car_id` (protocol v2), reset when the line
+//! is seen or the car is not RUNNING. See [`policy::LOST_LINE_STOP_AFTER`].
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::{
-    extract::{ConnectInfo, DefaultBodyLimit, State},
-    http::Extensions,
+    extract::{DefaultBodyLimit, State},
     http::StatusCode,
     routing::get,
     routing::post,
     Json, Router,
 };
-use circuit_race_core::line::{POSITION_MAX, POSITION_MIN};
+use circuit_race_core::line::{NORMALIZED_MAX, POSITION_MAX, POSITION_MIN};
 use circuit_race_core::motor::SPEED_MAX;
 use circuit_race_core::protocol::{
     CarState, Command, RunState, MAX_SENSORS, MAX_STATE_JSON_LEN, PROTOCOL_VERSION,
@@ -75,11 +71,13 @@ fn version_warn_due() -> bool {
     true
 }
 
-/// Line-lost streak, the seq of the last snapshot that changed it and when.
+/// Line-lost streak, the seq and uptime of the last snapshot that changed it,
+/// and when.
 #[derive(Debug)]
 struct LostStreak {
     count: u16,
     last_seq: Option<u32>,
+    last_uptime_ms: Option<u32>,
     updated: Instant,
 }
 
@@ -88,6 +86,7 @@ impl LostStreak {
         Self {
             count: 0,
             last_seq: None,
+            last_uptime_ms: None,
             updated: now,
         }
     }
@@ -108,8 +107,8 @@ const REBOOT_SEQ_WINDOW: u32 = 100;
 /// reboot (panic or hardware watchdog) leaves at least ~300 ms of silence.
 const REBOOT_MIN_SILENCE: Duration = Duration::from_millis(200);
 
-/// Line-lost streaks per client IP (`None` = client address unknown).
-type Streaks = HashMap<Option<IpAddr>, LostStreak>;
+/// Line-lost streaks per `car_id`.
+type Streaks = HashMap<u32, LostStreak>;
 
 /// Bound on tracked clients: a LAN with a few cars never gets near it. Past
 /// it a new client evicts an entry with no streak in progress or one not
@@ -127,13 +126,19 @@ pub fn app() -> Router {
         .with_state(Arc::new(Mutex::new(Streaks::new())))
 }
 
-/// `true` if every field is inside the range the car can produce.
+/// `true` if every field is inside the range the car can produce and the v2
+/// fields agree with each other (a stop reason only while stopped, no line
+/// and no sensor data while uncalibrated).
 fn in_range(state: &CarState) -> bool {
     usize::from(state.sensor_count) <= MAX_SENSORS
         && state
             .line_position
             .is_none_or(|p| (POSITION_MIN..=POSITION_MAX).contains(&p))
         && state.speed <= SPEED_MAX
+        && state.sensors.iter().all(|&v| v <= NORMALIZED_MAX)
+        && (state.stop_reason.is_none() || state.state == RunState::Stopped)
+        && (state.calibrated
+            || (state.line_position.is_none() && state.sensors == [0; MAX_SENSORS]))
 }
 
 /// Apply one snapshot, received at `now`, to `lost` and return the streak to
@@ -155,7 +160,14 @@ fn update_streak(lost: &mut LostStreak, state: &CarState, now: Instant) -> u16 {
         && lost.last_seq.is_some_and(|last| {
             state.seq < REBOOT_SEQ_WINDOW && last >= state.seq.saturating_add(REBOOT_SEQ_WINDOW)
         });
-    let rebooted = state.state != RunState::Running && (restarted_seq || silence >= REBOOT_GAP);
+    // Protocol v2: the car's uptime going back by more than REBOOT_GAP means
+    // it rebooted (a late retry is older by a few cycles at most). The seq and
+    // silence rules stay as a fallback.
+    let uptime_went_back = lost.last_uptime_ms.is_some_and(|last| {
+        u64::from(last) >= u64::from(state.uptime_ms) + REBOOT_GAP.as_millis() as u64
+    });
+    let rebooted = state.state != RunState::Running
+        && (uptime_went_back || restarted_seq || silence >= REBOOT_GAP);
     if !newer && !rebooted {
         return lost.count;
     }
@@ -165,6 +177,7 @@ fn update_streak(lost: &mut LostStreak, state: &CarState, now: Instant) -> u16 {
         0
     };
     lost.last_seq = Some(state.seq);
+    lost.last_uptime_ms = Some(state.uptime_ms);
     lost.updated = now;
     lost.count
 }
@@ -175,7 +188,6 @@ async fn health() -> &'static str {
 
 async fn decide(
     State(streaks): State<Arc<Mutex<Streaks>>>,
-    extensions: Extensions,
     Json(state): Json<CarState>,
 ) -> Result<Json<Command>, (StatusCode, &'static str)> {
     if state.version != PROTOCOL_VERSION {
@@ -194,9 +206,7 @@ async fn decide(
         return Err((StatusCode::UNPROCESSABLE_ENTITY, "field out of range"));
     }
     let streak = {
-        let client = extensions
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|ConnectInfo(addr)| addr.ip());
+        let client = state.car_id;
         // A poisoned lock only means another request panicked; the counters
         // are still plain numbers, so keep using them.
         let mut streaks = streaks.lock().unwrap_or_else(|e| e.into_inner());
@@ -285,6 +295,25 @@ mod tests {
         let soon = t + Duration::from_millis(300);
         assert_eq!(update_streak(&mut lost, &idle(0), soon), 0);
         assert_eq!(update_streak(&mut lost, &running(1), soon), 1);
+    }
+
+    #[test]
+    fn uptime_going_back_is_a_reboot_even_with_quick_restart() {
+        let t = Instant::now();
+        let mut lost = LostStreak::new(t);
+        let before = CarState {
+            uptime_ms: 7_500,
+            ..running(150)
+        };
+        assert_eq!(update_streak(&mut lost, &before, t), 1);
+        // 150 ms later, seq 120 (older, not < 100): only the uptime tells.
+        let after = CarState {
+            uptime_ms: 100,
+            ..idle(120)
+        };
+        let soon = t + Duration::from_millis(150);
+        assert_eq!(update_streak(&mut lost, &after, soon), 0);
+        assert_eq!(lost.last_seq, Some(120));
     }
 
     #[test]
