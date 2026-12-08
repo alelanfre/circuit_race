@@ -44,7 +44,7 @@ The firmware boots in IDLE with motor duty 0.
 Highest first:
 
 1. Brownout: only while RUNNING, battery below `BROWNOUT_MV` (3300 mV). Immediate cut, STOPPED.
-2. Physical button: while RUNNING the first LOW sample is a STOP (see "State machine and button") and the motor is cut in that same cycle, with no ramp; START re-arms the watchdog and sets the sequence session floor. A START is refused while a measured battery is below `BROWNOUT_MV`.
+2. Physical button: while RUNNING the first LOW sample is a STOP (see "State machine and button") and the motor is cut in that same cycle, with no ramp; START re-arms the watchdog and sets the sequence session floor. A START is refused while a measured battery is below `BROWNOUT_MV`, and while the IR calibration is not valid yet (sweep the sensors over line and background first).
 3. Agent STOP flag: STOPPED (reason `AgentStop`).
 4. Watchdog expiry: STOPPED (reason `AgentTimeout`); needs a physical START.
 5. Agent speed.
@@ -99,7 +99,7 @@ Bench checks still pending: a deliberate stall over 200 ms must reset the chip; 
 
 ## Protocol
 
-JSON, integers only, `PROTOCOL_VERSION = 1`. Encoded with `serde-json-core` on the device and `serde_json` on the host. Line lost is `line_position: null`. Command flags: bit `STOP = 1`.
+JSON, integers only, `PROTOCOL_VERSION = 1`. Encoded with `serde-json-core` on the device and `serde_json` on the host. Line lost is `line_position: null`. Command flags: bit `STOP = 1`. The v0 policy answers speed 0 while the line is lost and adds the STOP flag only after `LOST_LINE_STOP_AFTER` (3) consecutive RUNNING snapshots without it, so a gap or one noisy read does not end the run. Fields out of range (`sensor_count` > 5, `line_position` outside -1000..=1000, `speed` > 1000) get `422`.
 
 CarState (device to agent):
 

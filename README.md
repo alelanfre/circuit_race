@@ -33,7 +33,7 @@ The philosophy: build the brain small, test it safely, and design the architectu
 
 - **Firmware**: Rust on the controller. Reads sensors, exposes a physical input mapping layer, sends state to the agent, receives commands, drives actuators. No interpreter, no garbage collection pauses: hard real-time on a fast chassis.
 - **Agent loop**: Periodic cycle: collect state -> call Decision API -> parse command -> act.
-- **Safety**: Watchdog on agent commands. A missed or late command holds the last valid speed for 300 ms, then ramps linearly to zero over 500 ms, and the car stays stopped until a physical START. A physical STOP or a brownout cuts the motor with no ramp (STOP acts on the first button sample, within 50 ms; a 200 ms hardware watchdog resets the chip if the loop hangs; see SOFTWARE.md). See `crates/core/src/watchdog.rs`.
+- **Safety**: Watchdog on agent commands. A missed or late command holds the last valid speed for 300 ms, then ramps linearly to zero over 500 ms, and the car stays stopped until a physical START. A physical STOP or a brownout cuts the motor with no ramp (brownout is disabled until the battery sense on GPIO7 is wired: `BATTERY_SENSE_FITTED = false`) (STOP acts on the first button sample, within 50 ms; a 200 ms hardware watchdog resets the chip if the loop hangs; see SOFTWARE.md). See `crates/core/src/watchdog.rs`.
 
 ## Repository layout and getting started
 
