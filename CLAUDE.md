@@ -36,4 +36,6 @@ Circuit Race: autonomous miniature race cars driven by an AI agent. Onboard cont
 
 ## Language
 
-- Code and docs in English. Italian is fine for personal notes outside the repo.
+- Talk to the project owner in Italian (chat replies, questions, summaries).
+- Write every file in English: code, comments, docs, commit messages, PR descriptions.
+- Italian is fine for personal notes outside the repo.
