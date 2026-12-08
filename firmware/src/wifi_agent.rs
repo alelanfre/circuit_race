@@ -531,7 +531,10 @@ fn log_failure(last: &mut Option<Failure>, failure: Failure) {
     *last = Some(failure);
     match failure {
         Failure::Connect => println!("wifi: cannot connect to the Decision API"),
-        Failure::Timeout => println!("wifi: exchange timed out ({} ms)", REPLY_TIMEOUT.as_millis()),
+        Failure::Timeout => println!(
+            "wifi: exchange timed out ({} ms)",
+            REPLY_TIMEOUT.as_millis()
+        ),
         Failure::Exchange(ExchangeError::EncodeState) => {
             println!("wifi: cannot encode the car state")
         }

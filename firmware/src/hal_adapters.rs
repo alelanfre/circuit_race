@@ -1,14 +1,15 @@
 //! esp-hal implementations of the `circuit_race_core::traits` hardware traits.
 
+use circuit_race_core::battery::{battery_mv_from_pin_samples, BATTERY_SAMPLES};
 use circuit_race_core::traits::{BatteryMonitor, Clock, InputPin, LineSensor, MotorOutput};
-use esp_hal::analog::adc::{Adc, AdcConfig, AdcPin, Attenuation};
+use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcConfig, AdcPin, Attenuation};
 use esp_hal::delay::Delay;
 use esp_hal::gpio::interconnect::PeripheralOutput;
 use esp_hal::gpio::{DriveMode, Input, InputConfig, Level, Output, OutputConfig, Pull};
 use esp_hal::ledc::channel::{self, ChannelHW, ChannelIFace};
 use esp_hal::ledc::timer::{self, TimerIFace};
 use esp_hal::ledc::{LSGlobalClkSource, Ledc, LowSpeed};
-use esp_hal::peripherals::{ADC1, GPIO11, GPIO12, GPIO13, GPIO4, GPIO5, GPIO6};
+use esp_hal::peripherals::{ADC1, GPIO11, GPIO12, GPIO13, GPIO4, GPIO5, GPIO6, GPIO7};
 use esp_hal::time::{Instant, Rate};
 use esp_hal::Blocking;
 
@@ -195,39 +196,84 @@ impl InputPin for Button<'_> {
     }
 }
 
-/// Three TCRT5000-class IR sensors on ADC1, 11 dB attenuation (~0-3.1 V).
-pub struct IrArray<'a> {
+/// Attenuation of the battery-sense pin: 11 dB, the widest range (~0-3.1 V
+/// on the ESP32-S3), so a full 4.2 V cell (2.1 V after the 2:1 divider) and
+/// any overshoot stay below full scale.
+const BATTERY_ATTENUATION: Attenuation = Attenuation::_11dB;
+
+/// Battery-sense pin read through esp-hal's curve-fitting calibration
+/// (`AdcCalCurve`: eFuse line fit plus the ESP-IDF error polynomial), which
+/// makes `read_blocking` return millivolts at the pin instead of raw counts.
+type BatteryPin<'a> = AdcPin<GPIO7<'a>, ADC1<'a>, AdcCalCurve<ADC1<'a>>>;
+
+/// Everything on ADC1: the three TCRT5000-class IR sensors (11 dB, ~0-3.1 V,
+/// raw counts) and, when fitted, the logic-battery sense on GPIO7 (calibrated
+/// millivolts). One `Adc` instance owns the converter; the reads run one
+/// after the other in the control loop, so they never overlap.
+///
+/// Calibration note: esp-hal applies each pin's calibration "init code"
+/// before a conversion (`Adc::start_sample`, analog/adc/xtensa.rs). The IR
+/// pins use no calibration scheme (init code 0) and the battery pin uses the
+/// eFuse init code, so with the battery fitted the init code is rewritten
+/// (two regi2c writes, a few microseconds) on every switch. The IR readings
+/// stay raw counts either way; [`AnalogInputs::new`] does one warm-up read
+/// so they use the same init code from the first control cycle on.
+pub struct AnalogInputs<'a> {
     adc: Adc<'a, ADC1<'a>, Blocking>,
     left: AdcPin<GPIO4<'a>, ADC1<'a>>,
     center: AdcPin<GPIO5<'a>, ADC1<'a>>,
     right: AdcPin<GPIO6<'a>, ADC1<'a>>,
+    /// `None` when the battery divider is not fitted: GPIO7 is then never
+    /// configured and [`BatteryMonitor::read_mv`] reports `None`.
+    battery: Option<BatteryPin<'a>>,
 }
 
-impl<'a> IrArray<'a> {
-    /// Configure ADC1 and the three sensor pins.
-    pub fn new(adc1: ADC1<'a>, left: GPIO4<'a>, center: GPIO5<'a>, right: GPIO6<'a>) -> Self {
+impl<'a> AnalogInputs<'a> {
+    /// Configure ADC1 and the three IR sensor pins. `battery` is the GPIO7
+    /// pin when the divider is fitted (`pins::BATTERY_SENSE_FITTED`), else
+    /// `None`, in which case GPIO7 is not touched.
+    pub fn new(
+        adc1: ADC1<'a>,
+        left: GPIO4<'a>,
+        center: GPIO5<'a>,
+        right: GPIO6<'a>,
+        battery: Option<GPIO7<'a>>,
+    ) -> Self {
         let mut cfg = AdcConfig::new();
         let left = cfg.enable_pin(left, Attenuation::_11dB);
         let center = cfg.enable_pin(center, Attenuation::_11dB);
         let right = cfg.enable_pin(right, Attenuation::_11dB);
-        Self {
+        // Before `Adc::new`, which applies the attenuations set in `cfg`.
+        // `enable_pin_with_cal` reads the ADC calibration eFuses (and falls
+        // back to an internal-reference measurement if they are blank).
+        let battery = battery.map(|pin| cfg.enable_pin_with_cal(pin, BATTERY_ATTENUATION));
+        let mut inputs = Self {
             adc: Adc::new(adc1, cfg),
             left,
             center,
             right,
+            battery,
+        };
+        if let Some(pin) = inputs.battery.as_mut() {
+            // Warm-up (see the calibration note above): battery, then IR, so
+            // the IR init code is the same in every cycle including the first.
+            let _ = inputs.adc.read_blocking(pin);
+            let _ = inputs.adc.read_blocking(&mut inputs.left);
         }
+        inputs
     }
 }
 
-impl LineSensor for IrArray<'_> {
+impl LineSensor for AnalogInputs<'_> {
     fn sensor_count(&self) -> usize {
         IR_SENSOR_COUNT
     }
 
     fn read_raw(&mut self, out: &mut [u16]) -> usize {
         // `Adc::read_blocking` (analog/adc/xtensa.rs) returns u16 in 0..=4095
-        // (12 bit, no calibration scheme enabled). It polls the done flag of a
-        // hardware conversion that always completes, so it cannot hang.
+        // (12 bit, no calibration scheme on these pins). It polls the done
+        // flag of a hardware conversion that always completes, so it cannot
+        // hang.
         let values = [
             oriented(self.adc.read_blocking(&mut self.left), IR_INVERT_RAW),
             oriented(self.adc.read_blocking(&mut self.center), IR_INVERT_RAW),
@@ -239,13 +285,20 @@ impl LineSensor for IrArray<'_> {
     }
 }
 
-/// Battery monitor placeholder until the divider on GPIO7 is fitted
-/// (see `pins::BATTERY_SENSE_FITTED`). Always reports "not measured".
-pub struct NoBattery;
-
-impl BatteryMonitor for NoBattery {
+impl BatteryMonitor for AnalogInputs<'_> {
+    /// Logic-battery voltage, or `None` when the sense is not fitted or the
+    /// reading is implausible (see `circuit_race_core::battery`).
     fn read_mv(&mut self) -> Option<u16> {
-        None
+        let pin = self.battery.as_mut()?;
+        // With `AdcCalCurve` each result is the pin voltage in mV. The core
+        // takes the median of the conversions (one noisy sample must not
+        // trigger the immediate brownout stop), multiplies by the divider
+        // ratio and range-checks it.
+        let mut samples = [0u16; BATTERY_SAMPLES];
+        for s in &mut samples {
+            *s = self.adc.read_blocking(pin);
+        }
+        battery_mv_from_pin_samples(samples)
     }
 }
 

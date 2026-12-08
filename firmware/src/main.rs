@@ -8,6 +8,8 @@
 
 mod agent_client;
 mod hal_adapters;
+#[cfg(feature = "oled")]
+mod oled;
 mod pins;
 #[cfg(feature = "wifi-agent")]
 mod wifi_agent;
@@ -29,7 +31,7 @@ use esp_hal::peripherals::TIMG0;
 use esp_hal::time::Duration;
 use esp_hal::timer::timg::{MwdtStage, TimerGroup, Wdt};
 use esp_println::println;
-use hal_adapters::{Button, IrArray, LedcMotor, NoBattery, SystemClock};
+use hal_adapters::{AnalogInputs, Button, LedcMotor, SystemClock};
 
 // App descriptor required by the ESP-IDF 2nd-stage bootloader / espflash.
 esp_bootloader_esp_idf::esp_app_desc!();
@@ -94,8 +96,21 @@ fn main() -> ! {
     motor.set_duty(0);
 
     let mut button = Button::new(board.button);
-    let mut ir = IrArray::new(board.adc1, board.ir_left, board.ir_center, board.ir_right);
-    let mut battery = NoBattery;
+    // One ADC1 driver for the IR sensors and (when fitted) the battery sense.
+    // With BATTERY_SENSE_FITTED = false GPIO7 is never configured and the
+    // battery reads as unknown; the `Some` arm is still type-checked.
+    let battery_pin = if pins::BATTERY_SENSE_FITTED {
+        Some(board.battery_sense)
+    } else {
+        None
+    };
+    let mut analog = AnalogInputs::new(
+        board.adc1,
+        board.ir_left,
+        board.ir_center,
+        board.ir_right,
+        battery_pin,
+    );
     let clock = SystemClock;
     #[cfg(not(any(feature = "serial-agent", feature = "wifi-agent")))]
     let mut agent = LocalStubAgent::default();
@@ -107,7 +122,7 @@ fn main() -> ! {
         Err(e) => halt("serial agent", DebugDisplay(e)),
     };
 
-    let mut cfg = ControllerConfig::new(motor.max_duty(), ir.sensor_count());
+    let mut cfg = ControllerConfig::new(motor.max_duty(), analog.sensor_count());
     cfg.car_id = hal_adapters::car_id_from_mac();
     let mut controller = Controller::new(cfg);
     println!(
@@ -122,6 +137,11 @@ fn main() -> ! {
         "throttle: accel={}/cycle (0 = no limit) min_duty={} permille of {}",
         cfg.throttle.accel_per_cycle, cfg.throttle.min_duty_permille, cfg.duty_max
     );
+
+    // Status OLED (feature `oled`): brought up before the motor watchdog is
+    // armed; an absent panel is reported once and then costs nothing.
+    #[cfg(feature = "oled")]
+    let mut oled = oled::Oled::new(board.i2c0, board.oled_sda, board.oled_scl);
 
     let mut raw = [0u16; MAX_SENSORS];
     let mut cycle: u32 = 0;
@@ -138,9 +158,9 @@ fn main() -> ! {
 
     loop {
         let now_ms = clock.now_ms();
-        let n = ir.read_raw(&mut raw);
+        let n = analog.read_raw(&mut raw);
         let button_low = button.is_low();
-        let battery_mv = battery.read_mv();
+        let battery_mv = analog.read_mv();
         let out = controller.step(&ControlInputs {
             now_ms,
             button_low,
@@ -185,6 +205,21 @@ fn main() -> ! {
                 agent.rx_counts().1
             );
         }
+        // One 128-byte page per cycle (~3.5 ms on I2C when the panel is
+        // present), after the motor and agent work of this cycle.
+        #[cfg(feature = "oled")]
+        oled.tick(cycle, || circuit_race_core::display::StatusView {
+            state: out.state,
+            stop_reason: out.stop_reason,
+            speed: out.speed,
+            duty: out.duty,
+            line: out.car_state.line_position,
+            calibrated: controller.calibration().is_valid(),
+            watchdog: out.watchdog,
+            battery_mv,
+            agent_rx: agent.rx_counts(),
+            overruns,
+        });
         cycle = cycle.wrapping_add(1);
 
         // Fixed-rate schedule; if a cycle overran, resync instead of bursting.
@@ -249,7 +284,7 @@ fn custom_halt() -> ! {
 /// Print the pin assignment once at boot (helps when wiring the car).
 fn log_pin_map() {
     println!(
-        "pins: motor pwm=GPIO{} dir=GPIO{} button=GPIO{} ir={:?} battery=GPIO{} (fitted={}) oled sda=GPIO{} scl=GPIO{} rgb=GPIO{} agent={}",
+        "pins: motor pwm=GPIO{} dir=GPIO{} button=GPIO{} ir={:?} battery=GPIO{} (fitted={}) oled sda=GPIO{} scl=GPIO{} ({}) rgb=GPIO{} agent={}",
         pins::MOTOR_PWM_GPIO,
         pins::MOTOR_DIR_GPIO,
         pins::BUTTON_GPIO,
@@ -258,6 +293,11 @@ fn log_pin_map() {
         pins::BATTERY_SENSE_FITTED,
         pins::OLED_SDA_GPIO,
         pins::OLED_SCL_GPIO,
+        if cfg!(feature = "oled") {
+            "oled on"
+        } else {
+            "oled off"
+        },
         pins::STATUS_LED_GPIO,
         if cfg!(feature = "serial-agent") {
             "serial (UART0 rx GPIO44)"

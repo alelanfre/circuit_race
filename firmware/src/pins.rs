@@ -11,17 +11,20 @@
 //!   anything; GPIO44 is only taken as UART0 RX by the `serial-agent`
 //!   feature to receive bridge commands over the CP210x link.
 //! - JTAG GPIO39-42: not used.
-//! - GPIO8 (SDA) / GPIO9 (SCL): reserved for the SSD1306 OLED (DISPLAY.md).
+//! - GPIO8 (SDA) / GPIO9 (SCL): SSD1306 OLED on I2C0, feature `oled` only
+//!   (DISPLAY.md); left untouched by builds without it.
 //! - IR sensors on ADC1 (GPIO1-10) only: ADC2 cannot be read while WiFi runs.
 //! - GPIO48: onboard WS2812 RGB LED (reserved, not driven in v0).
 
 use esp_hal::peripherals::{
-    Peripherals, ADC1, GPIO11, GPIO12, GPIO13, GPIO4, GPIO5, GPIO6, LEDC, TIMG0,
+    Peripherals, ADC1, GPIO11, GPIO12, GPIO13, GPIO4, GPIO5, GPIO6, GPIO7, LEDC, TIMG0,
 };
 #[cfg(feature = "wifi-agent")]
 use esp_hal::peripherals::{CPU_CTRL, FROM_CPU_INTR0, FROM_CPU_INTR1, TIMG1, WIFI};
 #[cfg(feature = "serial-agent")]
 use esp_hal::peripherals::{GPIO44, UART0};
+#[cfg(feature = "oled")]
+use esp_hal::peripherals::{GPIO8, GPIO9, I2C0};
 
 /// GPIO number of the DRV8833 AIN1 input: LEDC PWM sets motor speed.
 /// Plain digital pin (ADC2 range, digital use only), no boot function.
@@ -44,31 +47,28 @@ pub const IR_GPIOS: [u8; IR_SENSOR_COUNT] = [4, 5, 6];
 /// Number of IR sensors fitted in v0 (HARDWARE.md: start with 3).
 pub const IR_SENSOR_COUNT: usize = 3;
 
-/// GPIO reserved for logic-battery sense (ADC1_CH6) through a 2:1 divider.
-/// Not read yet: see [`BATTERY_SENSE_FITTED`].
+/// GPIO of the logic-battery sense (ADC1_CH6): the 1S LiPo through a 2:1
+/// divider (`circuit_race_core::battery::DIVIDER_RATIO`). Read only when
+/// [`BATTERY_SENSE_FITTED`] is `true`.
 pub const BATTERY_SENSE_GPIO: u8 = 7;
 
 /// `false` until the battery divider is wired: a floating ADC pin would read
-/// garbage and could trigger a false brownout stop.
+/// garbage and could trigger a false brownout stop. While `false` the
+/// firmware never configures GPIO7 and reports the battery as unknown; set it
+/// to `true` (one line) once the divider is soldered, see SOFTWARE.md
+/// "Battery sense".
 pub const BATTERY_SENSE_FITTED: bool = false;
 
-// There is no ADC battery adapter yet: `main.rs` always uses `NoBattery`,
-// so flipping the constant above would silently change nothing while the
-// docs claimed brownout protection. Refuse to compile until the adapter
-// exists and this guard is removed with it.
-const _: () = if BATTERY_SENSE_FITTED {
-    panic!(
-        "BATTERY_SENSE_FITTED=true but no ADC battery adapter exists yet \
-         (firmware uses NoBattery): implement the adapter, wire it in \
-         main.rs, then remove this guard"
-    )
-};
-
-/// I2C SDA for the future SSD1306 OLED (reserved, unused in v0).
+/// I2C0 SDA of the SSD1306 OLED (feature `oled`; reserved otherwise).
 pub const OLED_SDA_GPIO: u8 = 8;
 
-/// I2C SCL for the future SSD1306 OLED (reserved, unused in v0).
+/// I2C0 SCL of the SSD1306 OLED (feature `oled`; reserved otherwise).
 pub const OLED_SCL_GPIO: u8 = 9;
+
+/// 7-bit I2C address of the SSD1306 module: 0x3C is the common default
+/// (0x3D when the module's address jumper is moved). Used by `oled.rs`.
+#[cfg_attr(not(feature = "oled"), allow(dead_code))] // read by `oled.rs` only
+pub const OLED_I2C_ADDR: u8 = 0x3C;
 
 /// Onboard WS2812 RGB status LED (reserved, unused in v0).
 pub const STATUS_LED_GPIO: u8 = 48;
@@ -89,7 +89,7 @@ pub const UART0_RX_GPIO: u8 = 44;
 pub struct BoardPins {
     /// LEDC peripheral (motor PWM).
     pub ledc: LEDC<'static>,
-    /// ADC1 peripheral (IR sensors).
+    /// ADC1 peripheral (IR sensors and, when fitted, battery sense).
     pub adc1: ADC1<'static>,
     /// Timer group 0: its MWDT is the hardware motor-safety watchdog.
     /// (On the ESP32-S3 esp-hal keeps time with SYSTIMER, not TIMG0.)
@@ -106,6 +106,19 @@ pub struct BoardPins {
     pub ir_center: GPIO5<'static>,
     /// Right IR sensor, GPIO6 / ADC1_CH5.
     pub ir_right: GPIO6<'static>,
+    /// Logic-battery sense, GPIO7 / ADC1_CH6. Always taken (taking the
+    /// singleton does not touch the pad); configured as an analog input only
+    /// when [`BATTERY_SENSE_FITTED`] is `true`.
+    pub battery_sense: GPIO7<'static>,
+    /// I2C0 controller for the OLED.
+    #[cfg(feature = "oled")]
+    pub i2c0: I2C0<'static>,
+    /// OLED SDA, GPIO8.
+    #[cfg(feature = "oled")]
+    pub oled_sda: GPIO8<'static>,
+    /// OLED SCL, GPIO9.
+    #[cfg(feature = "oled")]
+    pub oled_scl: GPIO9<'static>,
     /// UART0, for the serial agent's RX side.
     #[cfg(feature = "serial-agent")]
     pub uart0: UART0<'static>,
@@ -149,6 +162,13 @@ impl BoardPins {
             ir_left: p.GPIO4,
             ir_center: p.GPIO5,
             ir_right: p.GPIO6,
+            battery_sense: p.GPIO7,
+            #[cfg(feature = "oled")]
+            i2c0: p.I2C0,
+            #[cfg(feature = "oled")]
+            oled_sda: p.GPIO8,
+            #[cfg(feature = "oled")]
+            oled_scl: p.GPIO9,
             #[cfg(feature = "serial-agent")]
             uart0: p.UART0,
             #[cfg(feature = "serial-agent")]

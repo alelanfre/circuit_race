@@ -16,11 +16,17 @@
 //! - [`protocol`]: wire types exchanged with the Decision API (JSON).
 //! - [`http`]: HTTP/1.1 framing of `POST /v1/decide` for the WiFi agent.
 //! - [`control`]: the main-loop body minus hardware.
+//! - [`battery`]: logic-battery mV from the sense-divider ADC reading.
+//! - [`font`]: hand-made 5x7 ASCII bitmap font for the OLED.
+//! - [`display`]: OLED text frame buffer and status page (firmware feature `oled`).
 //! - [`start_refusal`]: why a START press was refused (for the log).
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod battery;
 pub mod control;
+pub mod display;
+pub mod font;
 pub mod http;
 pub mod input_map;
 pub mod line;

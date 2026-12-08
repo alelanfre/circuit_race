@@ -46,6 +46,8 @@ Status notes: "code done" means the software is written and its logic is covered
 - [ ] Dual-battery architecture wired (alkalines motor, LiPo logic).
 - [ ] Vertical stack inside stock Mini 4WD dimensions.
 - [ ] Weight check under 150g.
+- [ ] Logic battery sense: firmware done (GPIO7, calibrated ADC, plausibility bounds, host-tested; `BATTERY_SENSE_FITTED = false`). Open: solder the 2:1 divider, enable the flag, check against a multimeter.
+- [ ] Status OLED (DISPLAY.md): firmware done behind feature `oled` (SSD1306 on I2C0, own font and frame buffer, one page per cycle); bench-verified with no panel wired (`oled: not found`, `overruns=0`). Open: wire a panel, check the picture and measure the per-cycle I2C time; body-shell mount.
 
 ## Milestone 6 - Race ready
 

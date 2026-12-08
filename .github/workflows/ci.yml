@@ -87,7 +87,7 @@ jobs:
       # firmware/examples/, which include src/ modules via #[path].
       - name: Clippy
         working-directory: firmware
-        run: cargo clippy --release --all-targets --locked -- -D warnings && cargo clippy --release --locked --features serial-agent -- -D warnings && cargo clippy --release --locked --features wifi-agent -- -D warnings
+        run: cargo clippy --release --all-targets --locked -- -D warnings && cargo clippy --release --locked --features serial-agent -- -D warnings && cargo clippy --release --locked --features wifi-agent -- -D warnings && cargo clippy --release --locked --features oled -- -D warnings
 
       - name: Build
         working-directory: firmware

@@ -16,10 +16,10 @@ Board: ESP32-S3 (rev v0.2, 8 MB flash, CP210x USB-UART bridge on UART0).
 | 6 | IR sensor right | ADC1_CH5 | used v0 | ADC1 only. | `IR_GPIOS[2]` |
 | 1 | IR sensor far left (5-sensor bumper) | ADC1_CH0 | reserved | Added when the bumper grows from 3 to 5 sensors. | (none yet) |
 | 2 | IR sensor far right (5-sensor bumper) | ADC1_CH1 | reserved | Same as above. | (none yet) |
-| 7 | Logic battery sense via 2:1 divider | ADC1_CH6 | reserved | `BATTERY_SENSE_FITTED = false`: a floating ADC pin would read garbage and cause a false brownout stop. | `BATTERY_SENSE_GPIO` |
+| 7 | Logic battery sense via 2:1 divider | ADC1_CH6, 11 dB, curve calibration | reserved (code ready) | Read by `AnalogInputs` (same ADC1 driver as the IR sensors) only when `BATTERY_SENSE_FITTED = true`; while `false` the pin is never configured, because a floating ADC pin reads garbage. Readings outside 2500..=4500 mV report "unknown". | `BATTERY_SENSE_GPIO` |
 | 10 | Spare analog input | ADC1_CH9 | spare | Unassigned, but reserved in code so nothing takes it silently. | `SPARE_ADC_GPIO` |
-| 8 | I2C SDA for SSD1306 OLED | I2C | reserved | See [DISPLAY.md](DISPLAY.md). | `OLED_SDA_GPIO` |
-| 9 | I2C SCL for SSD1306 OLED | I2C | reserved | See [DISPLAY.md](DISPLAY.md). | `OLED_SCL_GPIO` |
+| 8 | I2C0 SDA, SSD1306 OLED | I2C0, 400 kHz, internal pull-up | feature `oled` | Untouched without the feature. See [DISPLAY.md](DISPLAY.md). | `OLED_SDA_GPIO` |
+| 9 | I2C0 SCL, SSD1306 OLED | I2C0, 400 kHz, internal pull-up | feature `oled` | Same as above. OLED address `OLED_I2C_ADDR = 0x3C`. | `OLED_SCL_GPIO` |
 | 48 | Onboard WS2812 RGB LED | Output | reserved, not driven | Possible status LED later. | `STATUS_LED_GPIO` |
 | 43 | UART0 TX (U0TXD) to CP210x | Output, UART0 | used (logs/flashing) | esp-println log output; never wire anything else to it. | (none) |
 | 44 | UART0 RX (U0RXD) from CP210x | Input, UART0 | used only with `serial-agent` | Receives `C {Command}` lines from the PC serial bridge over the CP210x link; in other builds it is not taken. Never wire anything else to it. | `UART0_RX_GPIO` |
@@ -33,7 +33,8 @@ Sensor count in v0: `IR_SENSOR_COUNT = 3`, `IR_GPIOS = [4, 5, 6]` (left to right
 | TIMG0 (MWDT) | Hardware motor watchdog, 200 ms | all |
 | SYSTIMER | esp-hal time base (`Instant`) | all |
 | LEDC timer 0 / channel 0 | Motor PWM | all |
-| ADC1 | IR sensors | all |
+| ADC1 | IR sensors (+ battery sense when fitted) | all |
+| I2C0 | SSD1306 status OLED | `oled` |
 | UART0 | Logs (TX GPIO43); serial agent RX GPIO44 | all / `serial-agent` |
 | TIMG1 timer 0 | esp-rtos scheduler tick and embassy-time alarm | `wifi-agent` |
 | FROM_CPU_INTR0 / FROM_CPU_INTR1 | esp-rtos context switch, core 0 / core 1 | `wifi-agent` |
@@ -61,6 +62,8 @@ All analog inputs use ADC1 (GPIO1-10). ADC2 cannot be read while WiFi is active,
 - Motor PWM 20 kHz: above the audible range, so the motor does not whine.
 - 10-bit duty resolution: duty max is 1023 (`MOTOR_DUTY_MAX`); speed 0..=1000 from the core is scaled to it.
 - IR ADC: 12-bit (`ADC_RAW_MAX = 4095`), 11 dB attenuation, the widest input range (roughly 0-3.1 V on the ESP32-S3), to cover the sensor output swing.
+- Battery sense: 11 dB attenuation, esp-hal `AdcCalCurve` (pin mV), x2 for the divider (`DIVIDER_RATIO`), plausible range 2500..=4500 mV for a 1S cell (`crates/core/src/battery.rs`).
+- OLED: I2C 400 kHz (SSD1306 maximum), 5 ms software timeout per write, address 0x3C (0x3D with the module's address jumper moved).
 - `IR_INVERT_RAW = false`: the core expects the raw value to rise over the line. Not verified yet; flip it after the bench test if the module reads lower over the black line.
 
 ## Wiring notes

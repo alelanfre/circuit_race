@@ -81,8 +81,8 @@ fn main() -> ! {
     let board = pins::BoardPins::take(peripherals);
     println!("TEST {} START", NAME);
 
-    // ADC1 set up exactly like `hal_adapters::IrArray::new`: 11 dB on each pin.
-    // Built here (not via IrArray) to see the unclamped raw value: IrArray
+    // ADC1 set up exactly like `hal_adapters::AnalogInputs::new`: 11 dB on each pin.
+    // Built here (not via AnalogInputs) to see the unclamped raw value: AnalogInputs
     // clamps to ADC_RAW_MAX, which would hide an out-of-range reading.
     let mut cfg = AdcConfig::new();
     let mut left = cfg.enable_pin(board.ir_left, Attenuation::_11dB);
@@ -90,7 +90,7 @@ fn main() -> ! {
     let mut right = cfg.enable_pin(board.ir_right, Attenuation::_11dB);
     let mut adc = Adc::new(board.adc1, cfg);
 
-    // Same order as IrArray::read_raw: left, center, right.
+    // Same order as AnalogInputs::read_raw: left, center, right.
     let mut read_all = || -> [u16; IR_SENSOR_COUNT] {
         [
             adc.read_blocking(&mut left),
