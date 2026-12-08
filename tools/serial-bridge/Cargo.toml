@@ -1,0 +1,19 @@
+[package]
+name = "serial-bridge"
+description = "PC bridge: relays CarState lines from the car's USB serial port to the Decision API and commands back"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Serial port access (crates.io, MPL-2.0). Default features off: no libudev
+# system library needed on Linux CI; USB enumeration is not used.
+serialport = { version = "4.10", default-features = false }
+
+[dev-dependencies]
+circuit-race-core = { path = "../../crates/core", features = ["std"] }
+decision-api = { path = "../../decision-api" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
+axum = "0.8"
+serde_json = "1"

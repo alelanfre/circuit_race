@@ -139,6 +139,8 @@ The firmware link to the agent is non-blocking (`AgentClient::poll` at the start
 
 The Decision API binds to `DECISION_API_ADDR` (default `127.0.0.1:8080`, loopback only). For the car to reach it over WiFi, set `DECISION_API_ADDR=0.0.0.0:8080`. The API has no authentication: expose it only on a trusted LAN.
 
+USB serial bridge (bench, before WiFi): build the firmware with `cargo build --release --features serial-agent` and flash it. The car then prints `S {CarState}` on UART0 every cycle and reads `C {Command}` lines on UART0 RX (GPIO44); human logs stay on the same port. On the PC run the Decision API and `cargo run -p serial-bridge --release -- --port COM4 --api 127.0.0.1:8080` (any free port: set the same one in `DECISION_API_ADDR`). The bridge POSTs each state, writes the reply back, prints the car's log lines as `[car] ...` and every 5 s a `stats:` line (relayed, rejected, HTTP errors, latency). The status line's `agent_rx=ok/bad` counts the commands the car received. Bench result: 20 states/s relayed, ~1 ms mean round trip, `agent_rx` +20/s, `overruns=0`.
+
 The Milestone 4 WiFi client is not implemented yet. `LocalStubAgent` echoes the state `seq` and returns speed 300/1000 while the line is seen, so Milestones 1 and 2 run without WiFi. Like the Decision API policy it answers speed 0 while the line is lost and adds the STOP flag after 3 consecutive RUNNING snapshots without it (`STUB_LOST_LINE_STOP_AFTER`).
 
 ## Hardware self-tests
