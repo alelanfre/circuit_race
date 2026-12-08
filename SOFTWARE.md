@@ -35,7 +35,7 @@ Runs at 20 Hz (`CONTROL_PERIOD_MS = 50`):
 1. Read button, IR sensors and battery (battery is not fitted yet, reads as unknown).
 2. `Controller::step(inputs)`, where inputs include the command received since the last cycle.
 3. `motor.set_duty(out.duty)`.
-4. `agent.exchange(&out.car_state)` returns the next pending command.
+4. `agent.send(&out.car_state)` queues the snapshot; the next cycle starts with `agent.poll()`, which returns the newest reply received (non-blocking).
 5. Log status about once per second (every 20 cycles).
 
 The firmware boots in IDLE with motor duty 0.
@@ -101,12 +101,12 @@ Both resets were verified on the bench with the self-tests below (`hw_watchdog`:
 
 ## Protocol
 
-JSON, integers only, `PROTOCOL_VERSION = 1`. Encoded with `serde-json-core` on the device and `serde_json` on the host. Line lost is `line_position: null`. Command flags: bit `STOP = 1`. The v0 policy answers speed 0 while the line is lost and adds the STOP flag only after `LOST_LINE_STOP_AFTER` (3) consecutive RUNNING snapshots without it, so a gap or one noisy read does not end the run. The API keeps one count per client IP (cars behind the same NAT share it): only snapshots with a newer `seq` count, so retries and late snapshots are ignored, and a non-RUNNING snapshot resets the count. An older non-RUNNING snapshot is taken as a reboot (count and `seq` baseline reset) if it arrives at least 1 s after the last accepted one, or if its `seq` is below 100 while the last one was at least 100 higher and at least 200 ms have passed since the last accepted snapshot. Up to 64 clients are tracked; a new one evicts an entry with no count in progress or not updated for 1 s, and if none can be evicted (all cars racing) it is served fail-safe: STOP on its first RUNNING snapshot without the line. Fields out of range (`sensor_count` > 5, `line_position` outside -1000..=1000, `speed` > 1000) get `422`.
+JSON, integers only, `PROTOCOL_VERSION = 2` (the API rejects any other version with `400`). Encoded with `serde-json-core` on the device and `serde_json` on the host. Line lost is `line_position: null`. Command flags: bit `STOP = 1`. The v0 policy answers speed 0 while the line is lost and adds the STOP flag only after `LOST_LINE_STOP_AFTER` (3) consecutive RUNNING snapshots without it, so a gap or one noisy read does not end the run. The API keeps one count per `car_id` (not authenticated yet: any device on the LAN can send snapshots with another car's id; per-car tokens are planned with the WiFi client): only snapshots with a newer `seq` count, so retries and late snapshots are ignored, and a non-RUNNING snapshot resets the count. An older non-RUNNING snapshot is taken as a reboot (count and `seq` baseline reset) if its `uptime_ms` is at least 1 s behind the last accepted one, if it arrives at least 1 s after the last accepted one, or if its `seq` is below 100 while the last one was at least 100 higher and at least 200 ms have passed since the last accepted snapshot. Up to 64 cars are tracked; a new one evicts an entry with no count in progress or not updated for 1 s, and if none can be evicted (all cars racing) it is served fail-safe: STOP on its first RUNNING snapshot without the line. Fields out of range (`sensor_count` > 5, `line_position` outside -1000..=1000, `speed` > 1000) get `422`.
 
 CarState (device to agent):
 
 ```json
-{"version":1,"seq":42,"line_position":-250,"sensors":[0,120,900,40,0],"sensor_count":5,"speed":600,"battery_mv":3900,"state":"running"}
+{"version":2,"car_id":7,"seq":42,"uptime_ms":12345,"state":"running","stop_reason":null,"watchdog":"fresh","calibrated":true,"line_position":-250,"sensors":[0,120,900,40,0],"sensor_count":5,"speed":600,"last_cmd_seq":41,"battery_mv":3900}
 ```
 
 Command (agent to device):
@@ -115,7 +115,25 @@ Command (agent to device):
 {"seq":42,"speed":700,"flags":0}
 ```
 
-`battery_mv` of 0 means unknown. `state` is `idle`, `running` or `stopped`.
+CarState fields (v2):
+
+| Field | Meaning |
+|---|---|
+| `version` | `PROTOCOL_VERSION` (2) |
+| `car_id` | last 4 bytes of the chip MAC (printed at boot as `car_id xxxxxxxx`) |
+| `seq` | snapshot number, wraps at `u32::MAX`; every command echoes it |
+| `uptime_ms` | milliseconds since boot, wraps after ~49 days |
+| `state` | `idle`, `running` or `stopped` |
+| `stop_reason` | `button`, `agent_stop`, `agent_timeout`, `brownout`, or `null` when not stopped |
+| `watchdog` | `fresh`, `holding`, `ramping` or `expired` |
+| `calibrated` | every IR sensor calibrated; while `false`, START is refused, `sensors` are 0 and `line_position` is `null`, and the policy answers 0 without STOP |
+| `line_position` | -1000..=1000, `null` when the line is lost or not calibrated |
+| `sensors`, `sensor_count` | normalized readings 0..=1000, left to right |
+| `speed` | speed applied after the watchdog, 0..=1000 |
+| `last_cmd_seq` | `seq` of the last speed command accepted since START, `null` before the first one |
+| `battery_mv` | logic battery in mV, `null` when not measured |
+
+The firmware link to the agent is non-blocking (`AgentClient::poll` at the start of a cycle, `AgentClient::send` at the end): a slow agent shows up as missed cycles for the watchdog, never as a stalled loop.
 
 ## Agent link
 
