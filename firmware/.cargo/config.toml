@@ -19,4 +19,6 @@ ESP_LOG = "info"
 
 [unstable]
 # The Xtensa targets ship without a prebuilt core library.
-build-std = ["core"]
+# `alloc` too: the wifi-agent stack (esp-alloc heap, esp-radio) needs it.
+# Builds without that feature never link it.
+build-std = ["core", "alloc"]

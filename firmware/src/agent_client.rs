@@ -1,8 +1,11 @@
 //! Link to the Decision API.
 //!
-//! Milestone 4 replaces [`LocalStubAgent`] with a WiFi/HTTP client that POSTs
-//! the `CarState` JSON to `/v1/decide`. Until then the stub lets M1/M2 run on
-//! the bench without any network or credentials.
+//! Three implementations of [`AgentClient`], one per build:
+//! - default: [`LocalStubAgent`], offline, for bench M1/M2 tests without any
+//!   network or credentials;
+//! - feature `serial-agent`: `SerialAgent`, UART0 to the PC bridge;
+//! - feature `wifi-agent`: `crate::wifi_agent::WifiAgent`, HTTP over WiFi
+//!   to `POST /v1/decide` (Milestone 4).
 //!
 //! [`LocalStubAgent`] drives at [`STUB_SPEED`] (300/1000) while the car is
 //! RUNNING and sees the line. Like the Decision API policy it answers speed 0
@@ -38,17 +41,26 @@ pub trait AgentClient {
 
 /// Fixed low speed used by the stub: 300/1000 = 30 % duty, slow enough for
 /// bench tests with the wheels in the air.
-#[cfg_attr(feature = "serial-agent", allow(dead_code))] // unused with the serial agent
+#[cfg_attr(
+    any(feature = "serial-agent", feature = "wifi-agent"),
+    allow(dead_code)
+)] // unused with the serial or WiFi agent
 pub const STUB_SPEED: u16 = 300;
 
 /// Consecutive RUNNING snapshots without the line before the stub sends STOP:
 /// 3 x 50 ms = 150 ms, the same value as the Decision API's
 /// `LOST_LINE_STOP_AFTER` (decision-api/src/policy.rs).
-#[cfg_attr(feature = "serial-agent", allow(dead_code))] // unused with the serial agent
+#[cfg_attr(
+    any(feature = "serial-agent", feature = "wifi-agent"),
+    allow(dead_code)
+)] // unused with the serial or WiFi agent
 pub const STUB_LOST_LINE_STOP_AFTER: u16 = 3;
 
 /// Offline stand-in for the Decision API.
-#[cfg_attr(feature = "serial-agent", allow(dead_code))] // unused with the serial agent
+#[cfg_attr(
+    any(feature = "serial-agent", feature = "wifi-agent"),
+    allow(dead_code)
+)] // unused with the serial or WiFi agent
 #[derive(Debug, Default)]
 pub struct LocalStubAgent {
     /// Consecutive RUNNING snapshots without the line.
@@ -67,7 +79,10 @@ impl AgentClient for LocalStubAgent {
     }
 }
 
-#[cfg_attr(feature = "serial-agent", allow(dead_code))] // unused with the serial agent
+#[cfg_attr(
+    any(feature = "serial-agent", feature = "wifi-agent"),
+    allow(dead_code)
+)] // unused with the serial or WiFi agent
 impl LocalStubAgent {
     fn decide(&mut self, state: &CarState) -> Command {
         let line_lost = state.state == RunState::Running && state.line_position.is_none();

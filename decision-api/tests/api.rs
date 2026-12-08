@@ -426,3 +426,85 @@ async fn device_codec_lost_line_stops() {
     assert_eq!((cmd.seq, cmd.speed), (7, 0));
     assert!(cmd.is_stop());
 }
+
+// ---------------------------------------------------------------------------
+// Optional car token (AppConfig::token / DECISION_API_TOKEN).
+// ---------------------------------------------------------------------------
+
+const TEST_TOKEN: &str = "test-token-123";
+
+fn app_with_token() -> axum::Router {
+    decision_api::app_with_config(decision_api::AppConfig {
+        token: Some(TEST_TOKEN.into()),
+    })
+    .0
+}
+
+/// POST a valid state with an optional `Authorization` header value.
+async fn post_with_auth(app: axum::Router, auth: Option<&str>) -> (StatusCode, Vec<u8>) {
+    let mut req = Request::post("/v1/decide").header("content-type", "application/json");
+    if let Some(auth) = auth {
+        req = req.header("authorization", auth);
+    }
+    send_to(app, req.body(Body::from(state_json(|_| {}))).unwrap()).await
+}
+
+#[tokio::test]
+async fn token_configured_and_missing_header_is_401() {
+    let (status, _) = post_with_auth(app_with_token(), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn token_configured_and_wrong_token_is_401() {
+    for auth in [
+        "Bearer wrong",
+        "Bearer test-token-12",
+        "Bearer test-token-1234",
+        "bearer test-token-123",
+        "test-token-123",
+        "Basic dGVzdA==",
+    ] {
+        let (status, _) = post_with_auth(app_with_token(), Some(auth)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{auth}");
+    }
+}
+
+#[tokio::test]
+async fn token_configured_and_right_token_is_200() {
+    let (status, body) =
+        post_with_auth(app_with_token(), Some(&format!("Bearer {TEST_TOKEN}"))).await;
+    assert_eq!(status, StatusCode::OK);
+    let cmd: Command = serde_json::from_slice(&body).unwrap();
+    assert_eq!(cmd.seq, 0);
+}
+
+#[tokio::test]
+async fn token_is_checked_before_the_body() {
+    // No token and an invalid body: 401, not 400/415/422.
+    let req = Request::post("/v1/decide")
+        .header("content-type", "text/plain")
+        .body(Body::from("not json"))
+        .unwrap();
+    let (status, _) = send_to(app_with_token(), req).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn token_configured_health_stays_open() {
+    let req = Request::get("/health").body(Body::empty()).unwrap();
+    let (status, body) = send_to(app_with_token(), req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"ok");
+}
+
+#[tokio::test]
+async fn no_token_configured_needs_no_header() {
+    let app = decision_api::app_with_config(decision_api::AppConfig::default()).0;
+    let (status, _) = post_with_auth(app, None).await;
+    assert_eq!(status, StatusCode::OK);
+    // A header sent anyway is ignored.
+    let app = decision_api::app_with_config(decision_api::AppConfig::default()).0;
+    let (status, _) = post_with_auth(app, Some("Bearer anything")).await;
+    assert_eq!(status, StatusCode::OK);
+}

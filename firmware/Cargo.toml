@@ -22,6 +22,19 @@ bench = false
 # Agent link over the USB serial bridge (tools/serial-bridge) instead of the
 # offline LocalStubAgent: `cargo build --release --features serial-agent`.
 serial-agent = []
+# Agent link over WiFi (station mode, HTTP to the Decision API). Links
+# Espressif's binary-only Wi-Fi libraries: see LICENSE-EXCEPTION.md.
+# Off by default; the default build contains no proprietary code.
+wifi-agent = [
+  "dep:esp-radio",
+  "dep:esp-rtos",
+  "dep:esp-alloc",
+  "dep:embassy-net",
+  "dep:embassy-executor",
+  "dep:embassy-time",
+  "dep:embassy-sync",
+  "dep:static_cell",
+]
 
 [dependencies]
 circuit-race-core = { path = "../crates/core" }
@@ -33,6 +46,17 @@ esp-println = { version = "=0.18.0", default-features = false, features = ["esp3
 esp-backtrace = { version = "=0.20.0", features = ["esp32s3", "panic-handler", "println", "custom-halt"] }
 esp-bootloader-esp-idf = { version = "=0.6.0", features = ["esp32s3"] }
 
+# ---- wifi-agent only (exact pins: esp-radio 1.0.0-beta.1 needs esp-hal ~1.2;
+# newer esp-rtos/esp-alloc need rustc 1.100) ----
+esp-radio = { version = "=1.0.0-beta.1", features = ["esp32s3", "wifi", "unstable"], optional = true }
+esp-rtos = { version = "=0.4.0", features = ["esp32s3", "esp-radio", "embassy"], optional = true }
+esp-alloc = { version = "=0.11.0", features = ["esp32s3"], optional = true }
+embassy-net = { version = "=0.9.1", features = ["tcp", "dhcpv4", "medium-ethernet", "proto-ipv4"], optional = true }
+embassy-executor = { version = "=0.10.0", optional = true }
+embassy-time = { version = "0.5", optional = true }
+embassy-sync = { version = "0.8", optional = true }
+static_cell = { version = "2.1", optional = true }
+
 [profile.dev]
 # Unoptimized Xtensa code is too slow and too large; keep debug builds usable.
 opt-level = "s"
@@ -42,3 +66,12 @@ opt-level = "s"
 lto = "fat"
 codegen-units = 1
 debug = 2
+
+# esp-radio docs (src/lib.rs, "Optimization level"): the radio code needs
+# opt-level 2 or 3, Wi-Fi may fail to connect otherwise. Only affects
+# builds with the wifi-agent feature.
+[profile.release.package.esp-radio]
+opt-level = 3
+
+[profile.dev.package.esp-radio]
+opt-level = 3

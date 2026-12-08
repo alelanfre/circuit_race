@@ -9,9 +9,16 @@
 mod agent_client;
 mod hal_adapters;
 mod pins;
+#[cfg(feature = "wifi-agent")]
+mod wifi_agent;
+
+#[cfg(all(feature = "serial-agent", feature = "wifi-agent"))]
+compile_error!(
+    "features `serial-agent` and `wifi-agent` are mutually exclusive: enable one agent link"
+);
 
 use agent_client::AgentClient;
-#[cfg(not(feature = "serial-agent"))]
+#[cfg(not(any(feature = "serial-agent", feature = "wifi-agent")))]
 use agent_client::LocalStubAgent;
 use circuit_race_core::control::{ControlInputs, Controller, ControllerConfig, CONTROL_PERIOD_MS};
 use circuit_race_core::line::MAX_SENSORS;
@@ -28,7 +35,16 @@ use hal_adapters::{Button, IrArray, LedcMotor, NoBattery, SystemClock};
 esp_bootloader_esp_idf::esp_app_desc!();
 
 /// Log one status line every this many cycles: 20 x 50 ms = 1 s.
+#[cfg(not(feature = "wifi-agent"))]
 const LOG_EVERY_CYCLES: u32 = 20;
+/// With wifi-agent: 100 x 50 ms = 5 s. esp-println (`critical-section`
+/// feature) keeps interrupts off on the printing core for the whole line, and
+/// core 0 also serves the WiFi MAC interrupt and the esp-rtos timer alarm: a
+/// ~200-char line at 115200 baud holds them for ~18 ms, which can push one
+/// in-flight exchange past REPLY_TIMEOUT (wifi_agent.rs). Printing every 5 s
+/// instead of every 1 s makes that a rare, fail-safe hiccup.
+#[cfg(feature = "wifi-agent")]
+const LOG_EVERY_CYCLES: u32 = 100;
 
 /// Hardware watchdog timeout: 200 ms = 4 control periods of 50 ms. Long
 /// enough to absorb one overrun cycle plus a blocking ~200-char status line
@@ -50,6 +66,12 @@ fn main() -> ! {
     let peripherals = esp_hal::init(esp_hal::Config::default());
     let board = pins::BoardPins::take(peripherals);
 
+    // WiFi agent: heap, esp-rtos and the core-1 network stack come up first,
+    // with the motor still unconfigured and long before the motor watchdog is
+    // armed (radio init takes a few hundred ms). See wifi_agent.rs.
+    #[cfg(feature = "wifi-agent")]
+    let wifi_agent = wifi_agent::WifiAgent::start(board.wifi);
+
     let mut ledc = Ledc::new(board.ledc);
     let motor_timer = match hal_adapters::motor_timer(&mut ledc) {
         Ok(t) => t,
@@ -65,8 +87,10 @@ fn main() -> ! {
     let mut ir = IrArray::new(board.adc1, board.ir_left, board.ir_center, board.ir_right);
     let mut battery = NoBattery;
     let clock = SystemClock;
-    #[cfg(not(feature = "serial-agent"))]
+    #[cfg(not(any(feature = "serial-agent", feature = "wifi-agent")))]
     let mut agent = LocalStubAgent::default();
+    #[cfg(feature = "wifi-agent")]
+    let mut agent = wifi_agent;
     #[cfg(feature = "serial-agent")]
     let mut agent = match agent_client::SerialAgent::new(board.uart0, board.uart0_rx) {
         Ok(a) => a,
@@ -207,6 +231,8 @@ fn log_pin_map() {
         pins::STATUS_LED_GPIO,
         if cfg!(feature = "serial-agent") {
             "serial (UART0 rx GPIO44)"
+        } else if cfg!(feature = "wifi-agent") {
+            "wifi (HTTP, core 1)"
         } else {
             "local stub"
         }

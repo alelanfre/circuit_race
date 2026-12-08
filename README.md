@@ -62,6 +62,8 @@ Documentation:
 
 GNU General Public License v3.0. See [LICENSE](LICENSE).
 
+The optional WiFi firmware build links Espressif's binary-only Wi-Fi libraries; an additional permission under GPL section 7 allows that combination. See [LICENSE-EXCEPTION.md](LICENSE-EXCEPTION.md).
+
 ## Contributing
 
 Pull requests welcome. Read CLAUDE.md before contributing.

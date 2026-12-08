@@ -87,11 +87,19 @@ jobs:
       # firmware/examples/, which include src/ modules via #[path].
       - name: Clippy
         working-directory: firmware
-        run: cargo clippy --release --all-targets --locked -- -D warnings && cargo clippy --release --locked --features serial-agent -- -D warnings
+        run: cargo clippy --release --all-targets --locked -- -D warnings && cargo clippy --release --locked --features serial-agent -- -D warnings && cargo clippy --release --locked --features wifi-agent -- -D warnings
 
       - name: Build
         working-directory: firmware
         run: cargo build --release --examples --locked && cargo build --release --locked && cargo build --release --locked --features serial-agent
+
+      # WiFi build in scan-only mode (no WIFI_* variables in CI). Checked only:
+      # it links Espressif's binary Wi-Fi libraries (LICENSE-EXCEPTION.md), so
+      # it is not uploaded. The default build at the end of this step makes the
+      # uploaded path below hold the default (stub-agent) firmware again.
+      - name: Build (wifi-agent, not uploaded)
+        working-directory: firmware
+        run: cargo build --release --locked --features wifi-agent && cargo build --release --locked
 
       - uses: actions/upload-artifact@v4
         with:
