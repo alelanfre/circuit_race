@@ -79,7 +79,7 @@ cargo run -p decision-api
 - `GET /health` returns `ok`.
 - `POST /v1/decide` takes a car state and returns a command.
 
-Policy (`decision-api/src/policy.rs`): `|line_position| <= 250` gives speed 800, off-center gives 400, line lost (`null`) gives 0; after `LOST_LINE_STOP_AFTER` (3) consecutive RUNNING snapshots without the line it adds the STOP flag (the car goes to STOPPED and needs a physical START). A retried snapshot (same `seq`) does not count twice.
+Policy (`decision-api/src/policy.rs`): `|line_position| <= 250` gives speed 800, off-center gives 400, line lost (`null`) gives 0; after `LOST_LINE_STOP_AFTER` (3) consecutive RUNNING snapshots without the line it adds the STOP flag (the car goes to STOPPED and needs a physical START). The count is kept per client IP and only snapshots with a newer `seq` count (retries and late snapshots are ignored); see SOFTWARE.md for the reboot and 64-client rules.
 
 bash (Linux, macOS, Git Bash):
 
