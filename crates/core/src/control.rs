@@ -25,7 +25,7 @@
 use crate::input_map::{InputEvent, InputMapper, DEBOUNCE_MS};
 use crate::line::{line_position, Calibration, MAX_SENSORS};
 use crate::motor::{clamp_speed, speed_to_duty};
-use crate::protocol::{CarState, Command, PROTOCOL_VERSION};
+use crate::protocol::{CarState, Command, WatchdogState, PROTOCOL_VERSION};
 use crate::start_refusal::RefusalReason;
 use crate::state::{RunState, StateEvent, StateMachine, StopReason};
 use crate::watchdog::{SpeedWatchdog, WatchdogStatus, HOLD_CYCLES, RAMP_CYCLES};
@@ -58,6 +58,9 @@ pub struct ControllerConfig {
     pub debounce_ms: u64,
     /// Brownout threshold (mV); a measured battery below this stops the car.
     pub brownout_mv: u16,
+    /// Car identifier sent in every [`CarState`] (the firmware derives it
+    /// from the chip MAC; 0 when unknown).
+    pub car_id: u32,
 }
 
 impl ControllerConfig {
@@ -70,6 +73,7 @@ impl ControllerConfig {
             ramp_cycles: RAMP_CYCLES,
             debounce_ms: DEBOUNCE_MS,
             brownout_mv: BROWNOUT_MV,
+            car_id: 0,
         }
     }
 }
@@ -126,6 +130,8 @@ pub struct Controller {
     start_seq: u32,
     /// Seq of the last accepted speed command (`start_seq - 1` right after START).
     last_cmd_seq: u32,
+    /// A speed command has been accepted in the current RUNNING session.
+    has_cmd: bool,
 }
 
 impl Controller {
@@ -142,6 +148,7 @@ impl Controller {
             seq: 0,
             start_seq: 0,
             last_cmd_seq: u32::MAX,
+            has_cmd: false,
         }
     }
 
@@ -216,6 +223,7 @@ impl Controller {
                 // ones count. `self.seq` is the seq of the CarState built below.
                 self.start_seq = self.seq;
                 self.last_cmd_seq = self.seq.wrapping_sub(1);
+                self.has_cmd = false;
                 self.sm.handle(StateEvent::Start);
             }
             Some(InputEvent::CalibrationReset) => {
@@ -240,6 +248,7 @@ impl Controller {
                 let fresh = current.filter(|c| self.is_newer(c.seq));
                 if let Some(c) = fresh {
                     self.last_cmd_seq = c.seq;
+                    self.has_cmd = true;
                 }
                 speed = self.wd.tick(fresh.map(|c| clamp_speed(c.speed)));
                 if self.wd.is_expired() {
@@ -257,7 +266,8 @@ impl Controller {
         // a position computed from a partly calibrated array means nothing.
         let mut sensors = [0u16; MAX_SENSORS];
         let n = self.calibration.normalize(inputs.raw_sensors, &mut sensors);
-        let line = if self.calibration.is_valid() {
+        let calibrated = self.calibration.is_valid();
+        let line = if calibrated {
             line_position(&sensors[..n])
         } else {
             sensors = [0; MAX_SENSORS];
@@ -266,13 +276,22 @@ impl Controller {
 
         let car_state = CarState {
             version: PROTOCOL_VERSION,
+            car_id: self.cfg.car_id,
             seq: self.seq,
+            // Wraps after ~49 days of uptime (documented in the protocol).
+            uptime_ms: inputs.now_ms as u32,
+            state: self.sm.state(),
+            stop_reason: self.sm.stop_reason(),
+            watchdog: WatchdogState::from(self.wd.status()),
+            calibrated,
             line_position: line,
             sensors,
             sensor_count: n as u8,
             speed,
-            battery_mv: inputs.battery_mv.unwrap_or(0),
-            state: self.sm.state(),
+            // Only meaningful inside a RUNNING session (protocol docs).
+            last_cmd_seq: (self.has_cmd && self.sm.state() == RunState::Running)
+                .then_some(self.last_cmd_seq),
+            battery_mv: inputs.battery_mv,
         };
         self.seq = self.seq.wrapping_add(1);
 
@@ -323,6 +342,37 @@ mod tests {
         c.calibration_mut().observe(&[0; MAX_SENSORS]);
         c.calibration_mut().observe(&[1000; MAX_SENSORS]);
         c
+    }
+
+    #[test]
+    fn car_state_v2_fields_track_the_controller() {
+        let mut cfg = ControllerConfig::new(DUTY_MAX, 3);
+        cfg.car_id = 0xBEEF;
+        let mut s = Sim::with(cfg);
+        let out = s.step(false, GOOD_MV, None);
+        let cs = out.car_state;
+        assert_eq!(cs.car_id, 0xBEEF);
+        assert_eq!(cs.uptime_ms, 0);
+        assert!(cs.calibrated);
+        assert_eq!(cs.stop_reason, None);
+        assert_eq!(cs.watchdog, WatchdogState::Expired);
+        assert_eq!(cs.last_cmd_seq, None);
+
+        let mut s = Sim::with(cfg);
+        s.press(GOOD_MV, None); // START
+        let out = s.step(false, GOOD_MV, None);
+        assert_eq!(out.car_state.last_cmd_seq, None, "no command yet");
+        assert_eq!(out.car_state.watchdog, WatchdogState::Holding);
+        let out = s.step(false, GOOD_MV, Some(500));
+        let accepted = out.car_state.seq - 1;
+        assert_eq!(out.car_state.last_cmd_seq, Some(accepted));
+        assert_eq!(out.car_state.watchdog, WatchdogState::Fresh);
+        assert_eq!(out.car_state.uptime_ms as u64, s.t - STEP_MS);
+
+        let out = s.press(GOOD_MV, None); // STOP
+        assert_eq!(out.car_state.stop_reason, Some(StopReason::Button));
+        assert_eq!(out.car_state.watchdog, WatchdogState::Expired);
+        assert_eq!(out.car_state.last_cmd_seq, None, "no session while stopped");
     }
 
     #[test]
@@ -785,7 +835,7 @@ mod tests {
         let mut s = Sim::running();
         let out = s.step(false, None, Some(900));
         assert_eq!((out.state, out.duty), (RunState::Running, 900));
-        assert_eq!(out.car_state.battery_mv, 0);
+        assert_eq!(out.car_state.battery_mv, None);
     }
 
     // (7) Bug 2 regressions.
@@ -994,12 +1044,12 @@ mod tests {
         let mut s = Sim::new();
         let out = s.step(false, None, None);
         assert_eq!(out.car_state.version, PROTOCOL_VERSION);
-        assert_eq!(out.car_state.battery_mv, 0);
+        assert_eq!(out.car_state.battery_mv, None);
         assert_eq!(out.car_state.sensor_count, 3);
         assert_eq!(out.car_state.state, out.state);
         let mut s = Sim::running();
         let out = s.step(false, GOOD_MV, Some(640));
-        assert_eq!(out.car_state.battery_mv, 3900);
+        assert_eq!(out.car_state.battery_mv, Some(3900));
         assert_eq!(out.car_state.speed, 640);
         assert_eq!(out.car_state.state, RunState::Running);
     }

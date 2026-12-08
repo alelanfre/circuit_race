@@ -8,7 +8,7 @@
 //! 2. `read_time`: one read of all three pins takes < 5 ms (max over 200).
 //! 3. `loop`: 100 cycles of the 50 ms fixed-rate loop doing the same work as
 //!    `src/main.rs` (ADC read, core `Controller::step` with no button, the
-//!    `LocalStubAgent` exchange, and the same ~200-char status line over UART
+//!    `LocalStubAgent` send/poll, and the same ~200-char status line over UART
 //!    every 20 cycles): no overrun, busy < 25 ms, duty 0 and state IDLE in
 //!    every cycle.
 //!
@@ -174,7 +174,6 @@ fn main() -> ! {
     let mut late_max = 0u64;
     let mut late_total = 0u64;
     let mut agent = LocalStubAgent::default();
-    let mut pending = None;
     let mut next_us = now_us();
     for cycle in 0..LOOP_CYCLES {
         let start = now_us();
@@ -185,9 +184,9 @@ fn main() -> ! {
             button_low: false,
             raw_sensors: &raw,
             battery_mv: None,
-            command: pending.take(),
+            command: agent.poll(),
         });
-        pending = agent.exchange(&out.car_state);
+        agent.send(&out.car_state);
         // Same status line as src/main.rs (blocking UART write, ~18 ms).
         if cycle % LOG_EVERY_CYCLES == 0 {
             println!(

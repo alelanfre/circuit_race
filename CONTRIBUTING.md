@@ -79,20 +79,20 @@ cargo run -p decision-api
 - `GET /health` returns `ok`.
 - `POST /v1/decide` takes a car state and returns a command.
 
-Policy (`decision-api/src/policy.rs`): `|line_position| <= 250` gives speed 800, off-center gives 400, line lost (`null`) gives 0; after `LOST_LINE_STOP_AFTER` (3) consecutive RUNNING snapshots without the line it adds the STOP flag (the car goes to STOPPED and needs a physical START). The count is kept per client IP and only snapshots with a newer `seq` count (retries and late snapshots are ignored); see SOFTWARE.md for the reboot and 64-client rules.
+Policy (`decision-api/src/policy.rs`): `|line_position| <= 250` gives speed 800, off-center gives 400, line lost (`null`) gives 0; after `LOST_LINE_STOP_AFTER` (3) consecutive RUNNING snapshots without the line it adds the STOP flag (the car goes to STOPPED and needs a physical START). The count is kept per `car_id` and only snapshots with a newer `seq` count (retries and late snapshots are ignored); see SOFTWARE.md for the reboot and 64-client rules.
 
 bash (Linux, macOS, Git Bash):
 
 ```bash
 curl http://127.0.0.1:8080/health
-curl -X POST http://127.0.0.1:8080/v1/decide -H "Content-Type: application/json" -d '{"version":1,"seq":42,"line_position":-250,"sensors":[0,120,900,40,0],"sensor_count":5,"speed":600,"battery_mv":3900,"state":"running"}'
+curl -X POST http://127.0.0.1:8080/v1/decide -H "Content-Type: application/json" -d '{"version":2,"car_id":7,"seq":42,"uptime_ms":12345,"state":"running","stop_reason":null,"watchdog":"fresh","calibrated":true,"line_position":-250,"sensors":[0,120,900,40,0],"sensor_count":5,"speed":600,"last_cmd_seq":41,"battery_mv":3900}'
 ```
 
 Windows PowerShell 5.1 (there `curl` is an alias for `Invoke-WebRequest`, so use `curl.exe` or `Invoke-RestMethod`):
 
 ```powershell
 curl.exe http://127.0.0.1:8080/health
-Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/v1/decide -ContentType 'application/json' -Body '{"version":1,"seq":42,"line_position":-250,"sensors":[0,120,900,40,0],"sensor_count":5,"speed":600,"battery_mv":3900,"state":"running"}'
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/v1/decide -ContentType 'application/json' -Body '{"version":2,"car_id":7,"seq":42,"uptime_ms":12345,"state":"running","stop_reason":null,"watchdog":"fresh","calibrated":true,"line_position":-250,"sensors":[0,120,900,40,0],"sensor_count":5,"speed":600,"last_cmd_seq":41,"battery_mv":3900}'
 ```
 
 Expected response: `{"seq":42,"speed":800,"flags":0}` (position -250 is inside the center band).

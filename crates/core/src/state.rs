@@ -20,8 +20,11 @@ pub enum RunState {
     Stopped,
 }
 
-/// Why the car entered [`RunState::Stopped`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Why the car entered [`RunState::Stopped`]. Sent to the agent in
+/// `CarState::stop_reason` as `"button"`, `"agent_stop"`, `"agent_timeout"`
+/// or `"brownout"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StopReason {
     /// Physical START/STOP button pressed while running.
     Button,

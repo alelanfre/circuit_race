@@ -3,15 +3,15 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use circuit_race_core::protocol::{
-    decode_command, encode_state, CarState, Command, RunState, MAX_COMMAND_JSON_LEN, MAX_SENSORS,
-    MAX_STATE_JSON_LEN,
+    decode_command, encode_state, CarState, Command, RunState, StopReason, MAX_COMMAND_JSON_LEN,
+    MAX_SENSORS, MAX_STATE_JSON_LEN, PROTOCOL_VERSION,
 };
 use decision_api::policy::{FAST_SPEED, LOST_LINE_STOP_AFTER, SLOW_SPEED};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 /// Wire example from the protocol docs (line slightly left of center).
-const WIRE_EXAMPLE: &str = r#"{"version":1,"seq":42,"line_position":-250,"sensors":[0,120,900,40,0],"sensor_count":5,"speed":600,"battery_mv":3900,"state":"running"}"#;
+const WIRE_EXAMPLE: &str = r#"{"version":2,"car_id":7,"seq":42,"uptime_ms":12345,"state":"running","stop_reason":null,"watchdog":"fresh","calibrated":true,"line_position":-250,"sensors":[0,120,900,40,0],"sensor_count":5,"speed":600,"last_cmd_seq":41,"battery_mv":3900}"#;
 
 /// Send a request and return status plus collected body bytes.
 async fn send(req: Request<Body>) -> (StatusCode, Vec<u8>) {
@@ -57,7 +57,11 @@ async fn post_lost_running(app: &axum::Router, first_seq: u32, n: u16) -> Comman
 }
 
 fn state_json(mutate: impl FnOnce(&mut CarState)) -> String {
-    let mut state = CarState::default();
+    // Calibrated by default: the policy answers 0 to uncalibrated cars.
+    let mut state = CarState {
+        calibrated: true,
+        ..CarState::default()
+    };
     mutate(&mut state);
     serde_json::to_string(&state).unwrap()
 }
@@ -155,29 +159,27 @@ async fn non_running_snapshots_do_not_charge_lost_streak() {
 }
 
 #[tokio::test]
-async fn each_client_ip_has_its_own_lost_streak() {
-    use axum::extract::ConnectInfo;
+async fn each_car_id_has_its_own_lost_streak() {
     let app = decision_api::app();
-    let post_from = |ip: [u8; 4], seq: u32, state: RunState| {
+    let post_from = |car_id: u32, seq: u32, state: RunState| {
         let app = app.clone();
         async move {
             let json = state_json(|s| {
+                s.car_id = car_id;
                 s.seq = seq;
                 s.line_position = None;
                 s.state = state;
             });
-            let mut req = Request::post("/v1/decide")
+            let req = Request::post("/v1/decide")
                 .header("content-type", "application/json")
                 .body(Body::from(json))
                 .unwrap();
-            req.extensions_mut()
-                .insert(ConnectInfo(std::net::SocketAddr::from((ip, 40000))));
             let (_, body) = send_to(app, req).await;
             serde_json::from_slice::<Command>(&body).unwrap()
         }
     };
-    let car_a = [192, 168, 1, 10];
-    let car_b = [192, 168, 1, 11];
+    let car_a = 10;
+    let car_b = 11;
     for seq in 0..u32::from(LOST_LINE_STOP_AFTER) - 1 {
         assert!(!post_from(car_a, seq, RunState::Running).await.is_stop());
         // Car B idling without the line must not reset car A's streak.
@@ -190,33 +192,31 @@ async fn each_client_ip_has_its_own_lost_streak() {
 
 #[tokio::test]
 async fn client_overflow_keeps_active_streaks() {
-    use axum::extract::ConnectInfo;
     let app = decision_api::app();
-    let post_from = |ip: [u8; 4], seq: u32, state: RunState| {
+    let post_from = |car_id: u32, seq: u32, state: RunState| {
         let app = app.clone();
         async move {
             let json = state_json(|s| {
+                s.car_id = car_id;
                 s.seq = seq;
                 s.line_position = None;
                 s.state = state;
             });
-            let mut req = Request::post("/v1/decide")
+            let req = Request::post("/v1/decide")
                 .header("content-type", "application/json")
                 .body(Body::from(json))
                 .unwrap();
-            req.extensions_mut()
-                .insert(ConnectInfo(std::net::SocketAddr::from((ip, 40000))));
             let (_, body) = send_to(app, req).await;
             serde_json::from_slice::<Command>(&body).unwrap()
         }
     };
-    let car = [10, 0, 0, 1];
+    let car = 1;
     for seq in 0..u32::from(LOST_LINE_STOP_AFTER) - 1 {
         post_from(car, seq, RunState::Running).await;
     }
     // Far more new clients than the tracking limit (a LAN scan).
     for i in 0..100u8 {
-        post_from([10, 0, 1, i], 0, RunState::Idle).await;
+        post_from(1000 + u32::from(i), 0, RunState::Idle).await;
     }
     let seq = u32::from(LOST_LINE_STOP_AFTER) - 1;
     assert!(post_from(car, seq, RunState::Running).await.is_stop());
@@ -224,22 +224,20 @@ async fn client_overflow_keeps_active_streaks() {
 
 #[tokio::test]
 async fn untracked_car_is_stopped_fail_safe_when_table_is_full() {
-    use axum::extract::ConnectInfo;
     let app = decision_api::app();
-    let post_from = |ip: [u8; 4], seq: u32| {
+    let post_from = |car_id: u32, seq: u32| {
         let app = app.clone();
         async move {
             let json = state_json(|s| {
+                s.car_id = car_id;
                 s.seq = seq;
                 s.line_position = None;
                 s.state = RunState::Running;
             });
-            let mut req = Request::post("/v1/decide")
+            let req = Request::post("/v1/decide")
                 .header("content-type", "application/json")
                 .body(Body::from(json))
                 .unwrap();
-            req.extensions_mut()
-                .insert(ConnectInfo(std::net::SocketAddr::from((ip, 40000))));
             let (_, body) = send_to(app, req).await;
             serde_json::from_slice::<Command>(&body).unwrap()
         }
@@ -247,10 +245,10 @@ async fn untracked_car_is_stopped_fail_safe_when_table_is_full() {
     // Fill the table: 64 clients racing with the line lost right now (none
     // can be evicted).
     for i in 0..64u8 {
-        post_from([10, 0, 2, i], 0).await;
+        post_from(2000 + u32::from(i), 0).await;
     }
     // The new car is served fail-safe: STOP on its first lost snapshot.
-    assert!(post_from([10, 0, 3, 1], 0).await.is_stop());
+    assert!(post_from(3001, 0).await.is_stop());
 }
 
 #[tokio::test]
@@ -260,6 +258,18 @@ async fn out_of_range_fields_are_422() {
         state_json(|s| s.line_position = Some(1001)),
         state_json(|s| s.line_position = Some(-1001)),
         state_json(|s| s.speed = 1001),
+        state_json(|s| s.sensors[0] = 1001),
+        // v2 consistency: stop reason only while stopped, no data uncalibrated.
+        state_json(|s| s.stop_reason = Some(StopReason::Button)),
+        state_json(|s| {
+            s.calibrated = false;
+            s.line_position = Some(0);
+        }),
+        state_json(|s| {
+            s.calibrated = false;
+            s.line_position = None;
+            s.sensors[2] = 500;
+        }),
     ];
     for json in bad {
         let (status, _) = post_json(json.clone()).await;
@@ -291,9 +301,11 @@ async fn response_has_exactly_the_command_keys() {
 
 #[tokio::test]
 async fn wrong_protocol_version_is_rejected() {
-    let (status, body) = post_json(state_json(|s| s.version = 2)).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body, b"unsupported protocol version");
+    for version in [1, PROTOCOL_VERSION + 1] {
+        let (status, body) = post_json(state_json(|s| s.version = version)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "version {version}");
+        assert_eq!(body, b"unsupported protocol version");
+    }
 }
 
 #[tokio::test]
@@ -339,12 +351,16 @@ async fn unknown_path_is_404() {
 async fn device_codec_round_trip_worst_case() {
     // Largest JSON the device can produce must fit its buffer.
     let widest = CarState {
+        car_id: u32::MAX,
         seq: u32::MAX,
+        uptime_ms: u32::MAX,
+        stop_reason: Some(StopReason::AgentTimeout),
         line_position: Some(i16::MIN),
         sensors: [u16::MAX; MAX_SENSORS],
         sensor_count: u8::MAX,
         speed: u16::MAX,
-        battery_mv: u16::MAX,
+        last_cmd_seq: Some(u32::MAX),
+        battery_mv: Some(u16::MAX),
         state: RunState::Stopped,
         ..CarState::default()
     };
@@ -352,12 +368,17 @@ async fn device_codec_round_trip_worst_case() {
     encode_state(&widest, &mut wide_buf).expect("worst-case state fits device buffer");
     // Widest state the API accepts (all fields at the edge of their range).
     let state = CarState {
+        car_id: u32::MAX,
         seq: u32::MAX,
+        uptime_ms: u32::MAX,
+        stop_reason: Some(StopReason::AgentTimeout),
+        calibrated: true,
         line_position: Some(-1000),
-        sensors: [u16::MAX; MAX_SENSORS],
+        sensors: [1000; MAX_SENSORS],
         sensor_count: MAX_SENSORS as u8,
         speed: 1000,
-        battery_mv: u16::MAX,
+        last_cmd_seq: Some(u32::MAX),
+        battery_mv: Some(u16::MAX),
         state: RunState::Stopped,
         ..CarState::default()
     };
@@ -390,6 +411,7 @@ async fn device_codec_lost_line_stops() {
         let state = CarState {
             seq,
             line_position: None,
+            calibrated: true,
             state: RunState::Running,
             ..CarState::default()
         };
