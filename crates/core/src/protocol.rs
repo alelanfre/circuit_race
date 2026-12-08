@@ -92,7 +92,8 @@ pub struct CarState {
     pub sensors: [u16; MAX_SENSORS],
     /// Number of meaningful entries in `sensors`.
     pub sensor_count: u8,
-    /// Speed currently applied (after the watchdog), `0..=1000`.
+    /// Speed currently applied (after the watchdog and throttle shaping, so
+    /// it may lag the commanded speed while accelerating), `0..=1000`.
     pub speed: u16,
     /// `seq` of the last speed command accepted in the current RUNNING
     /// session, `None` before the first one (or while not running a session).

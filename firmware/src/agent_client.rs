@@ -13,6 +13,7 @@
 use circuit_race_core::protocol::{flags, CarState, Command, RunState};
 
 #[cfg(feature = "serial-agent")]
+#[allow(unused_imports)] // the bench examples include this module but use only the stub
 pub use serial::SerialAgent;
 
 /// Non-blocking link to the agent. The control loop calls [`poll`] at the

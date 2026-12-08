@@ -19,6 +19,29 @@ pub const fn speed_to_duty(speed: u16, duty_max: u16) -> u16 {
     (s * duty_max as u32 / SPEED_MAX as u32) as u16
 }
 
+/// Like [`speed_to_duty`], with a minimum effective duty: a DC motor does not
+/// turn below some duty, so speeds `1..=SPEED_MAX` map linearly onto
+/// `min_duty..=duty_max`, where `min_duty = duty_max * min_permille / 1000`
+/// (`min_permille` clamped to 1000). Speed 0 is always duty 0.
+///
+/// With `min_permille == 0` the result equals [`speed_to_duty`] for every
+/// input. Overflow-free: every product is at most `1000 * u16::MAX` in u32,
+/// and the result never exceeds `duty_max`.
+pub const fn speed_to_duty_min(speed: u16, duty_max: u16, min_permille: u16) -> u16 {
+    let s = clamp_speed(speed) as u32;
+    if s == 0 {
+        return 0;
+    }
+    let p = if min_permille > 1000 {
+        1000
+    } else {
+        min_permille
+    } as u32;
+    let max = duty_max as u32;
+    let min = max * p / 1000;
+    (min + s * (max - min) / SPEED_MAX as u32) as u16
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,5 +113,41 @@ mod tests {
     fn speed_to_duty_is_const_evaluable() {
         const D: u16 = speed_to_duty(1000, 1023);
         assert_eq!(D, 1023);
+    }
+
+    #[test]
+    fn min_duty_zero_equals_plain_mapping() {
+        for duty_max in [0u16, 1, 255, 1000, 1023, u16::MAX] {
+            for s in 0..=1100u16 {
+                assert_eq!(
+                    speed_to_duty_min(s, duty_max, 0),
+                    speed_to_duty(s, duty_max)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn min_duty_mapping_is_monotonic_and_bounded() {
+        for p in [0u16, 1, 150, 500, 999, 1000, u16::MAX] {
+            let mut prev = 0u16;
+            for s in 0..=SPEED_MAX {
+                let d = speed_to_duty_min(s, 1023, p);
+                assert!(d >= prev && d <= 1023, "p={p} s={s} d={d}");
+                prev = d;
+            }
+            assert_eq!(speed_to_duty_min(SPEED_MAX, 1023, p), 1023);
+        }
+    }
+
+    #[test]
+    fn min_duty_endpoints() {
+        assert_eq!(speed_to_duty_min(0, 1023, 200), 0);
+        assert_eq!(speed_to_duty_min(1, 1023, 200), 204);
+        assert_eq!(speed_to_duty_min(1000, 1023, 200), 1023);
+        assert_eq!(speed_to_duty_min(1, 1023, 1000), 1023);
+        assert_eq!(speed_to_duty_min(1, 1023, u16::MAX), 1023);
+        assert_eq!(speed_to_duty_min(u16::MAX, u16::MAX, 300), u16::MAX);
+        assert_eq!(speed_to_duty_min(5, 0, 500), 0);
     }
 }

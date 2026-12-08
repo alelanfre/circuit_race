@@ -42,9 +42,19 @@ struct Sim {
 }
 
 impl Sim {
+    /// Default config with the acceleration limit disabled (accel 0), so
+    /// these scenarios keep testing the link, sequencing and the watchdog
+    /// rather than the ramp-up. The shaping itself is covered by
+    /// `throttle_shaping_with_real_defaults` and the controller unit tests.
     fn new() -> Self {
+        let mut cfg = ControllerConfig::new(DUTY_MAX, SENSORS);
+        cfg.throttle.accel_per_cycle = 0;
+        Self::with(cfg)
+    }
+
+    fn with(cfg: ControllerConfig) -> Self {
         Self {
-            ctl: Controller::new(ControllerConfig::new(DUTY_MAX, SENSORS)),
+            ctl: Controller::new(cfg),
             now_ms: 0,
             button_low: false,
             raw: [RAW_LOW; SENSORS],
@@ -386,4 +396,33 @@ fn json_link_round_trip_drives_the_car() {
     let n = encode_state(&out.car_state, &mut buf).expect("state fits buffer");
     let json = core::str::from_utf8(&buf[..n]).expect("utf-8");
     assert!(json.contains("\"line_position\":null"), "{json}");
+}
+
+#[test]
+fn throttle_shaping_with_real_defaults() {
+    let mut sim = Sim::with(ControllerConfig::new(DUTY_MAX, SENSORS));
+    sim.start_running();
+
+    // 0 -> 1000 in 10 cycles of 100 (0.5 s at 20 Hz); car_state reports the
+    // applied speed, the duty follows it.
+    for k in 1..=10u16 {
+        let out = sim.tick_speed(1000);
+        assert_eq!(out.speed, 100 * k);
+        assert_eq!(out.car_state.speed, out.speed);
+        assert_eq!(out.duty, speed_to_duty(100 * k, DUTY_MAX));
+    }
+
+    // Deceleration is immediate.
+    assert_eq!(sim.tick_speed(400).speed, 400);
+
+    // Physical STOP mid-ramp: duty 0 in the same cycle.
+    sim.tick_speed(1000);
+    let out = sim.click(Some(1000));
+    assert_eq!(out.event, Some(InputEvent::Stop));
+    assert_eq!((out.speed, out.duty), (0, 0));
+
+    // The next START ramps from 0 again.
+    let out = sim.click(None);
+    assert_eq!(out.event, Some(InputEvent::Start));
+    assert_eq!(sim.tick_speed(1000).speed, 100);
 }

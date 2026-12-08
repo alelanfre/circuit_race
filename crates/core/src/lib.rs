@@ -12,6 +12,7 @@
 //! - [`watchdog`]: agent-command watchdog (hold, then linear ramp to zero).
 //! - [`line`]: IR sensor calibration and weighted-average line position.
 //! - [`motor`]: speed (0..=1000) to PWM duty conversion.
+//! - [`throttle`]: acceleration limit and minimum effective duty.
 //! - [`protocol`]: wire types exchanged with the Decision API (JSON).
 //! - [`control`]: the main-loop body minus hardware.
 //! - [`start_refusal`]: why a START press was refused (for the log).
@@ -25,5 +26,6 @@ pub mod motor;
 pub mod protocol;
 pub mod start_refusal;
 pub mod state;
+pub mod throttle;
 pub mod traits;
 pub mod watchdog;
