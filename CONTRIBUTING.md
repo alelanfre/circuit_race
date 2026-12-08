@@ -10,9 +10,10 @@ Upstream names only; install them yourself.
 
 ## Repository layout
 
-- `Cargo.toml` (root): workspace with members `crates/core` and `decision-api`.
+- `Cargo.toml` (root): workspace with members `crates/core`, `decision-api` and `tools/serial-bridge`.
 - `crates/core` (`circuit-race-core`): `no_std`, zero-heap, host-testable logic (state machine, watchdog, line, protocol, controller).
-- `decision-api`: axum server, the "brain" (rule-based policy for now).
+- `decision-api`: axum server, the "brain" (rule-based policy, optional LLM strategist, optional shared-token auth via `DECISION_API_TOKEN`).
+- `tools/serial-bridge`: relays car states/commands between USB serial and the Decision API for bench runs without WiFi.
 - `firmware/`: excluded from the workspace. Own `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` and `.cargo/config.toml` targeting `xtensa-esp32s3-none-elf`.
 
 See [SOFTWARE.md](SOFTWARE.md) for architecture and [pins.md](pins.md) for wiring.

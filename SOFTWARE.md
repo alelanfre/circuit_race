@@ -29,6 +29,9 @@ decision-api/src/         (axum server)
   main.rs         Bind from DECISION_API_ADDR, RUST_LOG, optional DECISION_API_TOKEN
   lib.rs          Router: GET /health, POST /v1/decide (optional Bearer token check)
   policy.rs       Rule-based policy
+  strategist.rs   Optional LLM strategist (OpenRouter), retunes policy params
+  telemetry.rs    In-memory telemetry aggregates for the strategist
+tools/serial-bridge/  USB serial <-> Decision API relay for bench runs
 ```
 
 ## Main loop
@@ -67,7 +70,7 @@ Battery sense is not fitted yet (`BATTERY_SENSE_FITTED = false`, the firmware us
 
 ## Line sensing
 
-While IDLE the controller records min/max per sensor (calibration). Calibration only widens and is reset only by a reboot: sweep the bumper over line and background before the first START, and reboot if a reading spike skewed it (see issues.md). A sensor whose span is below `MIN_CALIBRATION_SPAN` (1000 raw counts, ~25 % of full scale) reads as 0; the value sits well above what a floating, disconnected ADC pin produces on its own (~700 counts measured on the bench), so a loose sensor wire cannot pass the START gate. Until every sensor is calibrated the car reports no sensor data and `line_position: null`. Normalized values are 0..=1000; the line position is a weighted average from -1000 (left) to 1000 (right), and `None` when every sensor is below `LINE_DETECT_THRESHOLD` (300). The core expects the raw value to rise over the line; `IR_INVERT_RAW` in `firmware/src/hal_adapters.rs` flips it if the sensor module works the other way (unverified until the bench test).
+While IDLE the controller records min/max per sensor (calibration). Calibration only widens; to start over, hold the button 2 s while the car is not running (calibration reset, see "State machine and button" below), then sweep the bumper over line and background again before the next START. Use the same reset if a reading spike skewed the calibration (see issues.md). A sensor whose span is below `MIN_CALIBRATION_SPAN` (1000 raw counts, ~25 % of full scale) reads as 0; the value sits well above what a floating, disconnected ADC pin produces on its own (~700 counts measured on the bench), so a loose sensor wire cannot pass the START gate. Until every sensor is calibrated the car reports no sensor data and `line_position: null`. Normalized values are 0..=1000; the line position is a weighted average from -1000 (left) to 1000 (right), and `None` when every sensor is below `LINE_DETECT_THRESHOLD` (300). The core expects the raw value to rise over the line; `IR_INVERT_RAW` in `firmware/src/hal_adapters.rs` flips it if the sensor module works the other way (unverified until the bench test).
 
 ## State machine and button
 
@@ -241,6 +244,12 @@ Cost note: `perplexity/sonar` is a web-search model billed per request; at one c
 
 ## Open questions
 
-- [ ] Blocking loop vs Embassy async runtime.
+Resolved: the control loop stays a blocking 20 Hz loop on core 0 (as the
+esp-rtos main task in `wifi-agent` builds), while the WiFi/network stack runs
+as Embassy tasks on core 1; see "WiFi agent" above.
+
 - [ ] Compact binary protocol instead of JSON, if payload size matters.
 - [ ] OTA update strategy for field firmware updates.
+- [ ] Where the Decision API runs beyond a trusted LAN (hosting, TLS and
+  per-car identity are undecided; today it is plain HTTP with one optional
+  shared token).
