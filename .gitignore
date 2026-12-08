@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# MicroPython / CircuitPython
+*.mpy
+boot.py
+
+# Build artifacts
+build/
+dist/
+*.elf
+*.bin
+*.hex
+*.o
+*.a
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*~
+
+# Secrets - NEVER commit these
+.env
+.env.*
+!.env.example
+secrets.h
+config_local.h
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
