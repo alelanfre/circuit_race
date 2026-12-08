@@ -98,13 +98,19 @@ impl LostStreak {
 /// takes well over a second. Within it, it is a late retry and is ignored.
 const REBOOT_GAP: Duration = Duration::from_secs(1);
 
+/// A non-RUNNING snapshot with a seq below this, while the last accepted seq
+/// is at least this much higher, is a rebooted car (seq restarts at 0 at
+/// boot; 100 snapshots = 5 s) even if it comes back within [`REBOOT_GAP`].
+const REBOOT_SEQ_WINDOW: u32 = 100;
+
 /// Line-lost streaks per client IP (`None` = client address unknown).
 type Streaks = HashMap<Option<IpAddr>, LostStreak>;
 
 /// Bound on tracked clients: a LAN with a few cars never gets near it. Past
-/// it a new client evicts the least recently updated entry with no streak in
-/// progress, or, if every entry has one, the least recently updated of all
-/// (a client that went away mid-streak), so a new car is always tracked.
+/// it a new client evicts an entry with no streak in progress or one not
+/// updated for [`REBOOT_GAP`] (a client that went away), idle ones first.
+/// Entries of cars still racing are never evicted: if nothing is evictable
+/// the new client is served fail-safe (STOP as soon as the line is lost).
 const MAX_TRACKED_CLIENTS: usize = 64;
 
 /// Build the HTTP router. Each router has its own line-lost streak counters.
@@ -132,14 +138,18 @@ fn in_range(state: &CarState) -> bool {
 /// as on the car): retries and late out-of-order snapshots leave the streak
 /// unchanged. A newer RUNNING snapshot without the line adds one, any other
 /// newer snapshot resets it. Exception: an older non-RUNNING snapshot more
-/// than [`REBOOT_GAP`] after the last accepted one is a rebooted car (seq
-/// restarted at 0) and resets the streak and the seq baseline.
+/// than [`REBOOT_GAP`] after the last accepted one, or with a seq that has
+/// clearly restarted (see [`REBOOT_SEQ_WINDOW`]), is a rebooted car and
+/// resets the streak and the seq baseline.
 fn update_streak(lost: &mut LostStreak, state: &CarState, now: Instant) -> u16 {
     let newer = lost
         .last_seq
         .is_none_or(|last| (1..=u32::MAX / 2).contains(&state.seq.wrapping_sub(last)));
+    let restarted_seq = lost.last_seq.is_some_and(|last| {
+        state.seq < REBOOT_SEQ_WINDOW && last >= state.seq.saturating_add(REBOOT_SEQ_WINDOW)
+    });
     let rebooted = state.state != RunState::Running
-        && now.saturating_duration_since(lost.updated) >= REBOOT_GAP;
+        && (restarted_seq || now.saturating_duration_since(lost.updated) >= REBOOT_GAP);
     if !newer && !rebooted {
         return lost.count;
     }
@@ -186,18 +196,28 @@ async fn decide(
         let mut streaks = streaks.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         if streaks.len() >= MAX_TRACKED_CLIENTS && !streaks.contains_key(&client) {
-            let oldest = streaks
+            let evictable = streaks
                 .iter()
+                .filter(|(_, s)| {
+                    s.count == 0 || now.saturating_duration_since(s.updated) >= REBOOT_GAP
+                })
                 .min_by_key(|(_, s)| (s.count > 0, s.updated))
                 .map(|(k, _)| *k);
-            if let Some(key) = oldest {
+            if let Some(key) = evictable {
                 streaks.remove(&key);
             }
         }
-        let lost = streaks
-            .entry(client)
-            .or_insert_with(|| LostStreak::new(now));
-        update_streak(lost, &state, now)
+        if streaks.len() < MAX_TRACKED_CLIENTS || streaks.contains_key(&client) {
+            let lost = streaks
+                .entry(client)
+                .or_insert_with(|| LostStreak::new(now));
+            update_streak(lost, &state, now)
+        } else if state.state == RunState::Running && state.line_position.is_none() {
+            // Untracked (table full of racing cars): fail safe, stop at once.
+            policy::LOST_LINE_STOP_AFTER
+        } else {
+            0
+        }
     };
     let cmd = policy::decide(&state, streak);
     tracing::debug!(
@@ -249,6 +269,16 @@ mod tests {
         let soon = t + Duration::from_millis(100);
         assert_eq!(update_streak(&mut lost, &idle(9), soon), 2);
         assert_eq!(update_streak(&mut lost, &running(12), soon), 3);
+    }
+
+    #[test]
+    fn quick_reboot_is_detected_by_restarted_seq() {
+        let t = Instant::now();
+        let mut lost = LostStreak::new(t);
+        update_streak(&mut lost, &running(5000), t);
+        let soon = t + Duration::from_millis(300);
+        assert_eq!(update_streak(&mut lost, &idle(0), soon), 0);
+        assert_eq!(update_streak(&mut lost, &running(1), soon), 1);
     }
 
     #[test]

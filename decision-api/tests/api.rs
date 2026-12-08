@@ -223,7 +223,7 @@ async fn client_overflow_keeps_active_streaks() {
 }
 
 #[tokio::test]
-async fn new_car_is_tracked_when_every_entry_has_a_streak() {
+async fn untracked_car_is_stopped_fail_safe_when_table_is_full() {
     use axum::extract::ConnectInfo;
     let app = decision_api::app();
     let post_from = |ip: [u8; 4], seq: u32| {
@@ -244,16 +244,13 @@ async fn new_car_is_tracked_when_every_entry_has_a_streak() {
             serde_json::from_slice::<Command>(&body).unwrap()
         }
     };
-    // Fill the table: 64 clients that lost the line once and went away.
+    // Fill the table: 64 clients racing with the line lost right now (none
+    // can be evicted).
     for i in 0..64u8 {
         post_from([10, 0, 2, i], 0).await;
     }
-    let car = [10, 0, 3, 1];
-    for seq in 0..u32::from(LOST_LINE_STOP_AFTER) - 1 {
-        assert!(!post_from(car, seq).await.is_stop());
-    }
-    let seq = u32::from(LOST_LINE_STOP_AFTER) - 1;
-    assert!(post_from(car, seq).await.is_stop());
+    // The new car is served fail-safe: STOP on its first lost snapshot.
+    assert!(post_from([10, 0, 3, 1], 0).await.is_stop());
 }
 
 #[tokio::test]
