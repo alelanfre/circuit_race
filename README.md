@@ -18,14 +18,15 @@ The philosophy: build the brain small, test it safely, and design the architectu
 - **Decision API**: The remote endpoint the agent calls to decide the next action.
 - **Vibe coding**: Building software by describing intent to an AI assistant rather than writing every line by hand.
 - **Digital twin**: The principle of developing and testing the control logic on a miniature platform before porting it to a larger one.
+- **Servo**: A motor with an internal feedback loop that rotates its shaft to a commanded angle and holds it. Used for steering on RC platforms with Ackermann geometry. Not present on a stock Mini 4WD, which has no steering: it goes straight by design.
 
 ## Hardware (planned)
 
 - **Chassis**: Mini 4WD or similar small RC platform (recyclable from existing kits).
 - **Controller**: ESP32 or RP2040-based board as the onboard handler, written in Rust.
-- **Actuators**: DC motor for propulsion, servo for steering.
+- **Actuators**: DC motor for propulsion (primary, always present). Servo for steering is **optional and future**: it belongs to a later upgrade or to non-Mini-4WD platforms (e.g. a 1/10 RC car with Ackermann steering). Version zero has no steering at all.
 - **Sensors**: Infrared line sensors for track following, optional encoders.
-- **Power**: Small LiPo battery, regulated to the controller and motors.
+- **Power**: Dual-battery architecture: alkalines for the motor rail, 1S LiPo for the logic rail, common ground. See HARDWARE.md Layer 3.
 - **API key storage**: Credentials live only on the chip, never in source code or the repository.
 
 ## Software (planned)
@@ -37,10 +38,11 @@ The philosophy: build the brain small, test it safely, and design the architectu
 ## Roadmap
 
 1. Glossary and architecture freeze (this commit).
-2. Hardware prototype: motor + servo + one sensor on a breadboard.
+2. Breadboard prototype: motor + one IR sensor + DRV8833 driver. The servo appears here only as an optional extra to validate the PWM channel for a future steering upgrade; it is not required for v0 and is absent from the Mini 4WD itself, which has no steering by design.
 3. Firmware v0: manual control via physical input mapping, written in Rust.
 4. Agent integration: first autonomous lap on a simple track.
 5. Mini 4WD chassis integration and race events.
+6. Optional steering servo integration on a non-Mini-4WD platform.
 
 ## License
 
