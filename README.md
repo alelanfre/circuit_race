@@ -22,7 +22,7 @@ The philosophy: build the brain small, test it safely, and design the architectu
 ## Hardware (planned)
 
 - **Chassis**: Mini 4WD or similar small RC platform (recyclable from existing kits).
-- **Controller**: ESP32 or RP2040-based board as the onboard handler.
+- **Controller**: ESP32 or RP2040-based board as the onboard handler, written in Rust.
 - **Actuators**: DC motor for propulsion, servo for steering.
 - **Sensors**: Infrared line sensors for track following, optional encoders.
 - **Power**: Small LiPo battery, regulated to the controller and motors.
@@ -30,7 +30,7 @@ The philosophy: build the brain small, test it safely, and design the architectu
 
 ## Software (planned)
 
-- **Firmware**: C/C++ or MicroPython on the controller. Reads sensors, exposes a physical input mapping layer, sends state to the agent, receives commands, drives actuators.
+- **Firmware**: Rust on the controller. Reads sensors, exposes a physical input mapping layer, sends state to the agent, receives commands, drives actuators.
 - **Agent loop**: Periodic cycle: collect state -> call Decision API -> parse command -> act.
 - **Safety**: Watchdog and timeout so the car stops if the agent is unreachable.
 
