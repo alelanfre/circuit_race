@@ -1,36 +1,38 @@
 # Roadmap
 
+Status notes: "code done" means the software is written and its logic is covered by host tests (`cargo test`). Hardware wiring and bench tests are tracked separately and are still pending unless marked otherwise.
+
 ## Milestone 0 - Foundation (done)
 
 - [x] Repository created, public, GPL-3.0.
 - [x] README with vision and glossary.
 - [x] CLAUDE.md with security and contribution rules.
 - [x] HARDWARE.md with layered chassis design.
-- [x] .gitignore for Rust/Python/embedded artifacts.
+- [x] .gitignore for Rust/embedded artifacts and secrets.
 
 ## Milestone 1 - Breadboard prototype
 
-- [ ] Wire ESP32 + DRV8833 + one TCRT5000 sensor + button on a breadboard.
-- [ ] Rust firmware: PWM motor control from a hardcoded speed value.
+- [ ] Wire ESP32-S3 + DRV8833 + one TCRT5000 sensor + button on a breadboard.
+- [x] Rust firmware: PWM motor control from a hardcoded speed value (code done, speed-to-duty mapping host-tested; bench test pending).
 - [ ] Verify motor response and sensor reading over serial.
-- [ ] Document pin mapping in `pins.md`.
+- [x] Document pin mapping in `pins.md` (mirrors `firmware/src/pins.rs`).
 
 ## Milestone 2 - Physical input mapping
 
-- [ ] Button pin-to-ground = START/STOP events in firmware.
-- [ ] State machine: IDLE -> RUNNING -> STOPPED.
-- [ ] Safety: motor cut on any fault.
+- [x] Button pin-to-ground = START/STOP events in firmware (code done, host-tested; hardware wiring pending).
+- [x] State machine: IDLE -> RUNNING -> STOPPED (code done, host-tested).
+- [x] Safety: speed watchdog holds the last speed for 300 ms, ramps to zero over 500 ms, then stays stopped until a physical START (code done, host-tested; bench test pending). Physical STOP and brownout cut the motor with no ramp (STOP acts on the first 50 ms button sample; hardware watchdog 200 ms and reset on panic; bench test pending).
 
 ## Milestone 3 - Sensor fusion
 
 - [ ] 3-sensor IR array on printed bumper.
-- [ ] Line position calculation (weighted average).
-- [ ] Sensor calibration routine at startup.
+- [x] Line position calculation (weighted average) (code done, host-tested).
+- [x] Sensor calibration routine: min/max calibration while IDLE (code done, host-tested; runs on hardware once the array is wired).
 
 ## Milestone 4 - Agent integration
 
-- [ ] Decision API endpoint (cloud function or local server).
-- [ ] Agent client in firmware: POST sensor state, receive speed command.
+- [x] Decision API endpoint: local axum server skeleton with `POST /v1/decide`, `GET /health` and a rule-based policy (code done, tested). Hosting choice (cloud function or local server) still open.
+- [ ] Agent client in firmware: POST sensor state, receive speed command. Only a local stub agent exists so far (fixed speed 300); the WiFi client is open.
 - [ ] End-to-end: first autonomous lap on a simple taped track.
 - [ ] Latency measurement and watchdog tuning.
 

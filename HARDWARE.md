@@ -26,7 +26,7 @@ Evolve a standard Tamiya Mini 4WD chassis into a platform that hosts the full in
 - Provides M2/M3 mounting holes for the electronics stack.
 - Integrated cable routing channels to keep wiring tidy and low.
 - Optional: integrated mount for a steering servo if differential steering is abandoned in favor of Ackermann.
-- Vertical stacking: ESP32 mounted upright on the plate to save footprint; sensors on the printed front bumper.
+- Vertical stacking: ESP32-S3 mounted upright on the plate to save footprint; sensors on the printed front bumper.
 - A central recess in the plate houses the controller below roof level.
 
 ### Layer 3: Power
@@ -34,23 +34,24 @@ Evolve a standard Tamiya Mini 4WD chassis into a platform that hosts the full in
 **Dual-battery architecture (two separate sources, common ground):**
 
 - **Motor rail**: alkaline AA cells (stock Mini 4WD battery holder) feeding the motor driver. High current, no regulation needed. Alkalines are acceptable here because the motor tolerates voltage sag.
-- **Logic rail**: single-cell LiPo (1S, 3.7V) dedicated to the ESP32, kept at stable voltage via a buck-boost regulator to 3.3V. Alkalines are NOT suitable for the logic side: under high load their voltage collapses and the ESP32 browns out mid-corner.
-- **Common ground**: the negative terminals of both batteries MUST be tied together. Without a shared reference, the PWM signals from the ESP32 have no ground path to the driver and commands are not interpreted.
+- **Logic rail**: single-cell LiPo (1S, 3.7V) dedicated to the ESP32-S3, kept at stable voltage via a buck-boost regulator to 3.3V. Alkalines are NOT suitable for the logic side: under high load their voltage collapses and the ESP32-S3 browns out mid-corner. Battery sense on GPIO7 (2:1 divider) is reserved but not fitted yet.
+- **Common ground**: the negative terminals of both batteries MUST be tied together. Without a shared reference, the PWM signals from the ESP32-S3 have no ground path to the driver and commands are not interpreted.
 - **Motor driver**: DRV8833 (Adafruit breakout, ~7 EUR) or TB6612FNG. H-bridge, up to 1.5A per channel, short-circuit protection. The brushed motor's two poles connect to the driver's output; direction reversal is possible by swapping polarity, but for Mini 4WD forward-only is enough, so PWM is used purely for speed.
-- **PWM**: ESP32 LEDC peripheral generates the duty cycle (0-1000 mapped to 0-100%). Agent requests 20% in corners, 100% on straights.
-- **Physical input mapping**: a button wired pin-to-ground on a GPIO = START event; handled in firmware before reaching the agent loop.
+- **PWM**: ESP32-S3 LEDC peripheral on GPIO11 (DRV8833 AIN1) generates a 20 kHz, 10-bit PWM signal. The agent speed 0-1000 is mapped to duty 0-1023 (0-100%). GPIO12 (AIN2) is held low, so the motor only runs forward. The v0 rule-based policy asks 800 with the line centered and 400 off-center; smarter agents can use the full range (e.g. slow in corners, full speed on straights).
+- **Physical input mapping**: a single START/STOP button on GPIO13, wired pin-to-ground (internal pull-up, active low). While RUNNING a press is STOP; otherwise it is START. The press is handled in firmware before reaching the agent loop. A button held at power-on is ignored until it is released. The button is sampled at 20 Hz (every 50 ms). While RUNNING, STOP acts on the first LOW sample (0-50 ms); START is debounced and needs a hold of about 100 ms (see SOFTWARE.md).
 - Battery compartment integrated into the 3D printed plate with a slide-in tray for quick swaps (both packs).
 
 ### Layer 4: Intelligence (the brain)
 
-- **Controller**: ESP32 (the one already at home for bring-up) or ESP32-S3, programmed in Rust `no_std`. Mounted on standoffs above the plate.
-- **Radio**: ESP32 built-in WiFi for the Decision API link. Latency is the critical factor; target sub-50ms round trip.
+- **Controller**: ESP32-S3 (the board already at home, rev v0.2, 8 MB flash, CP210x USB-UART for flashing and logs; the v0 target). Programmed in Rust `no_std` with bare-metal esp-hal, not ESP-IDF. Mounted on standoffs above the plate. Full pin table: [pins.md](pins.md).
+- **Radio**: ESP32-S3 built-in WiFi for the Decision API link (Milestone 4; until then the firmware uses a local stub agent). Latency is the critical factor; target sub-50ms round trip.
 - **API key**: stored in eFuse / OTP on the chip, never in flash that could be dumped casually.
-- **Watchdog**: firmware-level timeout; if the agent is unreachable, the car stops instead of continuing blind.
+- **Watchdog**: firmware-level timeout on agent commands. A missed or late command holds the last valid speed for 6 control cycles (300 ms at 20 Hz), then ramps linearly to zero over 10 cycles (500 ms), and the car stays stopped until a physical START. A physical STOP or a brownout (logic below 3300 mV while running; active only once the GPIO7 battery sense is fitted) cuts the motor with no ramp, in the cycle where it is detected (a STOP press is detected on the first LOW sample, 0-50 ms). Implemented in `crates/core/src/watchdog.rs`. A hardware watchdog (TIMG0 MWDT, 200 ms) resets the chip if the control loop hangs, and a panic also resets the chip; after a reset the DRV8833 pull-downs keep the motor off (see SOFTWARE.md).
 
 ### Layer 5: Sensing
 
 - Front-facing infrared line sensor array: start with 3 TCRT5000-class sensors on the printed bumper (5 if space allows; each is ~6x6mm, five fit in under 4cm).
+- Sensor pins: GPIO4 (left), GPIO5 (center), GPIO6 (right), all on ADC1. GPIO1 and GPIO2 are reserved for the 5-sensor bumper. See [pins.md](pins.md).
 - Optional: front ToF or ultrasonic for wall detection (the Christmas-crash problem).
 - Optional: wheel encoders on the rear axle for odometry.
 
@@ -58,7 +59,7 @@ Evolve a standard Tamiya Mini 4WD chassis into a platform that hosts the full in
 
 - Motor driver output to the stock brushed motor (PWM speed control).
 - Servo output reserved for future steering upgrade; not populated in v0.
-- Status LED and the physical START button.
+- Onboard RGB LED (WS2812 on GPIO48, reserved, not driven yet) and the physical START/STOP button on GPIO13.
 
 ## 3D printing notes
 
@@ -72,5 +73,5 @@ Evolve a standard Tamiya Mini 4WD chassis into a platform that hosts the full in
 - [ ] Brushed (stock Plasma Dash) vs brushless motor for the first build.
 - [x] 1S LiPo for logic + alkalines for motor (dual pack, common ground) - decided.
 - [ ] Whether to keep 4WD or drop to 2WD for weight.
-- [x] Radio: ESP32 built-in WiFi - decided for v0.
+- [x] Radio: ESP32-S3 built-in WiFi - decided for v0.
 - [ ] 3 vs 5 IR sensors on the front bumper.

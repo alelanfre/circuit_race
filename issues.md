@@ -2,8 +2,10 @@
 
 ## Watchdog: hold last valid command, no hard cut
 
-**Status:** open
+**Status:** RESOLVED (implemented in `crates/core/src/watchdog.rs`; precedence in `crates/core/src/control.rs`)
 **Priority:** high
+
+**Resolution:** `HOLD_CYCLES = 6` (300 ms at 20 Hz), then a linear ramp over `RAMP_CYCLES = 10` (500 ms), then STOPPED (`AgentTimeout`). Physical STOP and brownout cut with no ramp (STOP is detected on the first LOW sample, 0-50 ms after the press: see "STOP button latency" below). After expiry a physical START is required.
 
 Docs disagree on failure behavior:
 
@@ -17,6 +19,21 @@ Hard cut is unsafe mid-corner or mid-pack. Adopt SOFTWARE.md behavior:
 3. Brownout path stays immediate (separate, correct).
 4. Physical START/STOP always overrides with instant cut.
 
-**Files to update:** HARDWARE.md Layer 4, README safety bullet, SOFTWARE.md safety rules.
+**Files updated:** HARDWARE.md Layer 4, README safety bullet and SOFTWARE.md safety section now describe the hold-then-ramp behavior.
 
-**Open:** exact hold count, ramp profile (linear vs stepped), faster ramp in multi-car.
+**Decided:** hold count 6, linear ramp over 10 cycles (both configurable through `ControllerConfig`).
+
+**Still open:** tune the values on the track after latency measurement (ROADMAP Milestone 4); faster ramp in multi-car racing.
+
+## STOP button latency: short presses could be missed
+
+**Status:** RESOLVED (STOP fast path in `crates/core/src/input_map.rs`, `InputMapper::update`; judged against the state at the start of the cycle in `crates/core/src/control.rs`)
+**Priority:** high (safety)
+
+Problem: the button is sampled once per 50 ms control cycle and the debouncer (`DEBOUNCE_MS = 30`) can only confirm a level at the next sample, so a debounced press needed two consecutive LOW samples (about a 100 ms hold). A quick tap on STOP could leave the car running.
+
+Resolution (option 2 of the original proposal): while RUNNING, the first LOW sample after a debounced release is a STOP, with no debounce wait. Extra STOPs are harmless, so STOP needs no bounce rejection. START stays debounced (two LOW samples, hold about 100 ms). A button still held from the START press does not trigger the fast path: a debounced release must be seen first. A press that lands in the same cycle as a brownout stop is treated as a STOP, so it cannot become a START when the battery recovers.
+
+Trade-off: a single noisy LOW sample on GPIO13 now stops the car (fail-safe). The bench test must confirm that motor PWM noise does not cause false stops with only the internal pull-up; if it does, add an external pull-up (for example 4.7 kOhm) and a small capacitor to GND.
+
+Residual: a tap shorter than one control period (50 ms) that falls between two samples is still not seen. Sampling the button faster than the loop (option 1) would close that gap; not needed for v0.

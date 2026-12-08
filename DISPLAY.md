@@ -13,16 +13,17 @@ A 0.9 inch SSD1306 OLED (128x64) mounted in a slot cut into the Mini 4WD body sh
 
 ## What it shows
 
-- Connection status to the Decision API (connected / timeout / watchdog active).
-- Last valid speed command (0-1000) and current PWM duty.
+- Run state: `idle`, `running` or `stopped`, and the last stop reason (`Button`, `AgentStop`, `AgentTimeout`, `Brownout`).
+- Connection status to the Decision API (connected / timeout). Watchdog status: `Fresh` (command received), `Holding` (last speed kept, missed cycles counted), `Ramping` (speed falling to zero), `Expired` (stopped until a physical START).
+- Last valid speed command (0-1000) and current PWM duty (0-1023).
 - IR sensor readings (line position, per-sensor values).
 - Logic battery voltage (1S LiPo via ADC).
 - Last round-trip latency to the Decision API.
-- Fault flags: watchdog hold, brownout, sensor calibration state.
+- Fault flags: watchdog `Holding` / `Ramping` / `Expired`, brownout, sensor calibration state.
 
 ## Hardware notes
 
-- Display: SSD1306, I2C, 3.3 V only. On classic ESP32: SDA GPIO21, SCL GPIO22. On ESP32-S3: SDA GPIO8, SCL GPIO9 (Arduino defaults; remappable).
+- Display: SSD1306, I2C, 3.3 V only. Project pins on ESP32-S3: SDA GPIO8, SCL GPIO9 (reserved in `firmware/src/pins.rs`, see [pins.md](pins.md)). A classic ESP32 would use GPIO21/22 instead; this project does not use that board for the display.
 - Mount: 3D printed bezel or frame integrated into the body shell slot. PETG.
 - The display sits below roof level or flush with the shell cutout; no protrusion that catches on track barriers.
 - Weight budget: the 0.9 inch module is ~3 g, negligible against the 150 g target.

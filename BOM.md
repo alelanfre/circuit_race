@@ -6,11 +6,11 @@ Estimated costs for the v0 breadboard prototype and the v1 chassis build. Prices
 
 | Part | Qty | Est. price | Notes |
 | --- | --- | --- | --- |
-| ESP32 DevKit (or ESP32-S3) | 1 | 5-8 EUR | The one already at home |
+| ESP32-S3 DevKit (8 MB flash, CP210x USB-UART) | 1 | 5-8 EUR | The one already at home |
 | DRV8833 motor driver breakout | 1 | 7 EUR | Adafruit #2448 |
 | TCRT5000 IR sensor | 3 | 1 EUR | Start with 3 |
-| Tactile button | 1 | 0.5 EUR | Pin-to-ground START |
-| Status LED + resistor | 1 | 0.5 EUR | |
+| Tactile button | 1 | 0.5 EUR | Pin-to-ground START/STOP |
+| Status LED + resistor | 1 | 0.5 EUR | Optional: the DevKit has an onboard RGB LED on GPIO48 |
 | Breadboard + jumper wires | 1 | 5 EUR | |
 | AA battery holder (stock) | 1 | 0 EUR | Reused from Mini 4WD |
 | **Total prototype** | | **~20 EUR** | |
