@@ -27,7 +27,7 @@ Status notes: "code done" means the software is written and its logic is covered
 
 - [ ] 3-sensor IR array on printed bumper.
 - [x] Line position calculation (weighted average) (code done, host-tested).
-- [x] Sensor calibration routine: min/max calibration while IDLE (code done, host-tested; runs on hardware once the array is wired).
+- [ ] Sensor calibration routine. Today: implicit min/max that accumulates while IDLE and is only reset by a reboot (code done, host-tested). Pending: explicit sweep procedure and a reset, so one noise spike cannot skew a whole session.
 
 ## Milestone 4 - Agent integration
 

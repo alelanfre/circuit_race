@@ -10,7 +10,7 @@ The philosophy: build the brain small, test it safely, and design the architectu
 
 ## Glossary
 
-- **Agent**: The AI system (LLM or decision API) that receives sensor data and returns driving commands (steer, throttle, brake).
+- **Agent**: The AI system (LLM or decision API) that receives sensor data and returns driving commands (v0: a speed 0-1000 plus a STOP flag; steering only on future platforms).
 - **Handler / Controller**: The onboard microcontroller (the v0 board is an ESP32-S3; RP2040 remains a possible alternative) that executes the agent's commands on the physical actuators.
 - **Actuator**: Any output device: motors, servos, LEDs.
 - **Sensor input**: Any physical reading: infrared track sensors, encoders, analog force sensors.

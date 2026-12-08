@@ -25,7 +25,7 @@ Evolve a standard Tamiya Mini 4WD chassis into a platform that hosts the full in
 - A flat plate that bolts onto the existing Mini 4WD screw points.
 - Provides M2/M3 mounting holes for the electronics stack.
 - Integrated cable routing channels to keep wiring tidy and low.
-- Optional: integrated mount for a steering servo if differential steering is abandoned in favor of Ackermann.
+- Optional: integrated mount for a future Ackermann steering servo (not part of the stock Mini 4WD v0, which has no steering).
 - Vertical stacking: ESP32-S3 mounted upright on the plate to save footprint; sensors on the printed front bumper.
 - A central recess in the plate houses the controller below roof level.
 
