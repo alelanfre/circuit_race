@@ -9,6 +9,11 @@
 //! not blank (see [`decision_api::strategist`]); `OPENROUTER_MODEL` and
 //! `OPENROUTER_BASE_URL` override the model and the API root. The key is read
 //! from the environment only and never logged.
+//!
+//! Optional car token: when `DECISION_API_TOKEN` is set and not blank,
+//! `POST /v1/decide` requires `Authorization: Bearer <token>` (see
+//! [`decision_api::AppConfig`]). The token is never logged; only "enabled"
+//! or "disabled" is.
 
 use std::net::SocketAddr;
 
@@ -33,6 +38,15 @@ fn bind_addr(raw: Option<&str>) -> Result<SocketAddr, String> {
     value
         .parse()
         .map_err(|err| format!("invalid {ADDR_ENV} value {value:?}: {err}"))
+}
+
+/// Environment variable holding the optional car token.
+const TOKEN_ENV: &str = "DECISION_API_TOKEN";
+
+/// The car token from the raw env value: `None` if unset or blank (spaces
+/// around a real token are trimmed).
+fn token_from_env(raw: Option<String>) -> Option<String> {
+    raw.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty())
 }
 
 /// Resolves when Ctrl+C is pressed, so `axum::serve` can finish in-flight requests.
@@ -60,7 +74,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
     tracing::info!(%bound, "decision-api listening");
-    let (router, params, telemetry) = decision_api::app_with_handles();
+    let token = token_from_env(std::env::var(TOKEN_ENV).ok());
+    if token.is_some() {
+        tracing::info!("car token check enabled ({TOKEN_ENV} set)");
+    } else {
+        tracing::info!("car token check disabled ({TOKEN_ENV} not set)");
+    }
+    let (router, params, telemetry) =
+        decision_api::app_with_config(decision_api::AppConfig { token });
     match StrategistConfig::from_env() {
         Some(cfg) => {
             tracing::info!(model = %cfg.model, period = ?cfg.period, "LLM strategist enabled");
@@ -123,6 +144,14 @@ mod tests {
             err.contains("not-an-addr"),
             "error should show the value: {err}"
         );
+    }
+
+    #[test]
+    fn blank_token_disables_the_check() {
+        assert_eq!(token_from_env(None), None);
+        assert_eq!(token_from_env(Some(String::new())), None);
+        assert_eq!(token_from_env(Some("  \t ".into())), None);
+        assert_eq!(token_from_env(Some(" abc ".into())), Some("abc".into()));
     }
 
     #[test]

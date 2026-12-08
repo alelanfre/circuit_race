@@ -4,8 +4,16 @@
 //! - `POST /v1/decide`: body `CarState` JSON, response `Command` JSON.
 //! - `GET /health`: liveness probe, returns `ok`.
 //!
+//! Optional car token: when the router is built with a token
+//! ([`AppConfig::token`], from `DECISION_API_TOKEN` in the binary), every
+//! `POST /v1/decide` must carry `Authorization: Bearer <token>`; otherwise
+//! the answer is `401` before the body is even parsed. The comparison is
+//! constant-time and the token is never logged. `/health` stays open.
+//!
 //! Status codes:
 //! - `200`: decision returned.
+//! - `401`: a token is configured and the `Authorization` header is missing
+//!   or wrong.
 //! - `400`: `version` differs from [`PROTOCOL_VERSION`] (plain-text body), or
 //!   a JSON syntax error reported by axum's `Json` extractor.
 //! - `404`: unknown path.
@@ -37,8 +45,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::{
-    extract::{DefaultBodyLimit, State},
-    http::StatusCode,
+    extract::{DefaultBodyLimit, Request, State},
+    http::{header::AUTHORIZATION, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::get,
     routing::post,
     Json, Router,
@@ -140,8 +150,26 @@ struct AppState {
     telemetry: SharedTelemetry,
 }
 
-/// Build the HTTP router with default policy parameters. Each router has its
-/// own line-lost streak counters, parameters and telemetry.
+/// Router options.
+#[derive(Clone, Default)]
+pub struct AppConfig {
+    /// Car token: when `Some`, `POST /v1/decide` requires
+    /// `Authorization: Bearer <token>` and answers `401` otherwise.
+    pub token: Option<String>,
+}
+
+impl std::fmt::Debug for AppConfig {
+    /// Never prints the token itself.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppConfig")
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// Build the HTTP router with default policy parameters and no token check.
+/// Each router has its own line-lost streak counters, parameters and
+/// telemetry.
 pub fn app() -> Router {
     app_with_handles().0
 }
@@ -149,6 +177,11 @@ pub fn app() -> Router {
 /// Like [`app`], but also return the shared parameters and telemetry so a
 /// strategist can read the telemetry and update the parameters.
 pub fn app_with_handles() -> (Router, SharedParams, SharedTelemetry) {
+    app_with_config(AppConfig::default())
+}
+
+/// Like [`app_with_handles`], with explicit [`AppConfig`] (e.g. a token).
+pub fn app_with_config(config: AppConfig) -> (Router, SharedParams, SharedTelemetry) {
     let params: SharedParams = Arc::new(RwLock::new(PolicyParams::default()));
     let telemetry: SharedTelemetry = Arc::new(Mutex::new(Telemetry::default()));
     let state = AppState {
@@ -156,12 +189,48 @@ pub fn app_with_handles() -> (Router, SharedParams, SharedTelemetry) {
         params: Arc::clone(&params),
         telemetry: Arc::clone(&telemetry),
     };
+    let mut decide_route = post(decide);
+    if let Some(token) = config.token {
+        // route_layer: runs only for a matched route and method, before the
+        // body extractors, so a request without the token never reaches the
+        // JSON parser (401, not 400/415/422).
+        let expected: Arc<[u8]> = Arc::from(token.into_bytes());
+        decide_route =
+            decide_route.route_layer(middleware::from_fn_with_state(expected, require_token));
+    }
     let router = Router::new()
         .route("/health", get(health))
-        .route("/v1/decide", post(decide))
+        .route("/v1/decide", decide_route)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state);
     (router, params, telemetry)
+}
+
+/// Reject a request whose `Authorization` header is not `Bearer <expected>`.
+async fn require_token(
+    State(expected): State<Arc<[u8]>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let presented = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.as_bytes().strip_prefix(b"Bearer "));
+    match presented {
+        Some(token) if constant_time_eq(token, &expected) => next.run(request).await,
+        _ => (StatusCode::UNAUTHORIZED, "missing or invalid token").into_response(),
+    }
+}
+
+/// Compare `presented` with `expected` in a time that depends only on the
+/// length of `expected` (not on where the first difference is).
+fn constant_time_eq(presented: &[u8], expected: &[u8]) -> bool {
+    let mut diff = presented.len() ^ expected.len();
+    for (i, &e) in expected.iter().enumerate() {
+        let p = presented.get(i).copied().unwrap_or(0);
+        diff |= usize::from(p ^ e);
+    }
+    std::hint::black_box(diff) == 0
 }
 
 /// `true` if every field is inside the range the car can produce and the v2
@@ -308,6 +377,25 @@ mod tests {
             seq,
             ..CarState::default()
         }
+    }
+
+    #[test]
+    fn constant_time_eq_matches_only_equal_slices() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abd", b"abc"));
+        assert!(!constant_time_eq(b"ab", b"abc"));
+        assert!(!constant_time_eq(b"abcd", b"abc"));
+        assert!(!constant_time_eq(b"", b"abc"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn app_config_debug_redacts_token() {
+        let cfg = AppConfig {
+            token: Some("s3cret-value".into()),
+        };
+        let shown = format!("{cfg:?}");
+        assert!(!shown.contains("s3cret"), "{shown}");
     }
 
     #[test]
