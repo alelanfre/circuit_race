@@ -1,9 +1,15 @@
 //! Physical input mapping: pin-to-ground button -> debounced application events.
 //!
 //! The START/STOP button is a single momentary switch between a GPIO (internal
-//! pull-up enabled) and ground, so the pin reads LOW while pressed. One debounced
-//! press emits [`InputEvent::Stop`] when the car is running and
-//! [`InputEvent::Start`] otherwise. Release does nothing.
+//! pull-up enabled) and ground, so the pin reads LOW while pressed.
+//!
+//! While the car is not running, a press is judged on release:
+//! - short press (debounced press, then debounced release before
+//!   [`LONG_PRESS_MS`]): [`InputEvent::Start`] on the release;
+//! - long press (held [`LONG_PRESS_MS`]): [`InputEvent::CalibrationReset`]
+//!   once, while still held; the release then emits nothing.
+//!
+//! While the car is running a press is always [`InputEvent::Stop`], at once.
 //!
 //! STOP fast path: while the car is RUNNING and the debounced level is
 //! "released", the first LOW sample emits [`InputEvent::Stop`] at once, with
@@ -28,7 +34,15 @@ pub enum InputEvent {
     Start,
     /// Immediate motor cut (RUNNING -> STOPPED).
     Stop,
+    /// Forget the IR calibration and go back to IDLE to learn it again
+    /// (long press while not running).
+    CalibrationReset,
 }
+
+/// Hold time that turns a press (while not running) into a calibration reset
+/// instead of a START: 2 s is far longer than a normal tap (~0.1-0.5 s) and
+/// short enough to be practical on the bench.
+pub const LONG_PRESS_MS: u64 = 2_000;
 
 /// Time-based debouncer for an active-low input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,47 +103,85 @@ impl Default for Debouncer {
 }
 
 /// Maps the single START/STOP button to [`InputEvent`]s.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InputMapper {
     button: Debouncer,
+    long_press_ms: u64,
+    /// When the current press was debounced, if it began while not running
+    /// (only such a press can become a START or a calibration reset).
+    press_since_ms: Option<u64>,
+    /// The current press already emitted [`InputEvent::CalibrationReset`].
+    long_fired: bool,
 }
 
 impl InputMapper {
-    /// New mapper with the default [`DEBOUNCE_MS`].
+    /// New mapper with the default [`DEBOUNCE_MS`] and [`LONG_PRESS_MS`].
     pub const fn new() -> Self {
-        Self {
-            button: Debouncer::new(DEBOUNCE_MS),
-        }
+        Self::with_debounce(DEBOUNCE_MS)
     }
 
-    /// New mapper with a custom debounce time (ms).
+    /// New mapper with a custom debounce time (ms) and [`LONG_PRESS_MS`].
     pub const fn with_debounce(debounce_ms: u64) -> Self {
         Self {
             button: Debouncer::new(debounce_ms),
+            long_press_ms: LONG_PRESS_MS,
+            press_since_ms: None,
+            long_fired: false,
         }
     }
 
     /// Feed the raw button level. `running` is whether the car is currently
-    /// RUNNING; it decides whether a press means STOP or START.
+    /// RUNNING; it decides whether a press means STOP or START/reset.
     ///
     /// While running, the first LOW sample after a debounced release emits
-    /// [`InputEvent::Stop`] immediately (STOP fast path, see module docs). A
-    /// button still held from the START press does not trigger it, because
-    /// the debounced level is still "pressed" until a release settles.
+    /// [`InputEvent::Stop`] immediately (STOP fast path, see module docs).
+    /// While not running, a short press emits [`InputEvent::Start`] on its
+    /// debounced release and a press held [`LONG_PRESS_MS`] emits
+    /// [`InputEvent::CalibrationReset`] once. A press that was held at boot,
+    /// or that was a STOP, never becomes a START or a reset.
     pub fn update(&mut self, raw_low: bool, now_ms: u64, running: bool) -> Option<InputEvent> {
         if running && raw_low && !self.button.is_pressed() {
             self.button.force_pressed(now_ms);
+            self.press_since_ms = None;
             return Some(InputEvent::Stop);
         }
-        if self.button.update(raw_low, now_ms) {
-            Some(if running {
-                InputEvent::Stop
-            } else {
-                InputEvent::Start
-            })
-        } else {
-            None
+        let was_pressed = self.button.is_pressed();
+        self.button.update(raw_low, now_ms);
+        match (was_pressed, self.button.is_pressed()) {
+            // Debounced press.
+            (false, true) => {
+                if running {
+                    return Some(InputEvent::Stop);
+                }
+                self.press_since_ms = Some(now_ms);
+                self.long_fired = false;
+                None
+            }
+            // Debounced release: a short press that began while not running.
+            (true, false) => {
+                let short = self.press_since_ms.take().is_some() && !self.long_fired;
+                (short && !running).then_some(InputEvent::Start)
+            }
+            // Still held: long press -> calibration reset, once.
+            (true, true) => {
+                let since = self.press_since_ms?;
+                if !self.long_fired
+                    && !running
+                    && now_ms.saturating_sub(since) >= self.long_press_ms
+                {
+                    self.long_fired = true;
+                    return Some(InputEvent::CalibrationReset);
+                }
+                None
+            }
+            (false, false) => None,
         }
+    }
+}
+
+impl Default for InputMapper {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -155,7 +207,13 @@ mod tests {
         assert_eq!(m.update(false, 1100, false), None);
         assert_eq!(m.update(false, 1200, false), None);
         assert_eq!(m.update(true, 1300, false), None);
-        assert_eq!(m.update(true, 1400, false), Some(InputEvent::Start));
+        assert_eq!(m.update(true, 1400, false), None, "press debounced");
+        assert_eq!(m.update(false, 1500, false), None);
+        assert_eq!(
+            m.update(false, 1600, false),
+            Some(InputEvent::Start),
+            "START on release"
+        );
     }
 
     #[test]
@@ -164,13 +222,15 @@ mod tests {
         assert_eq!(m.update(false, 0, false), None);
         assert_eq!(m.update(false, DEBOUNCE_MS, false), None, "boot release");
         assert_eq!(m.update(true, 100, false), None);
+        assert_eq!(m.update(true, 100 + DEBOUNCE_MS, false), None, "pressed");
+        assert_eq!(m.update(true, 200, false), None, "held: nothing yet");
+        assert_eq!(m.update(false, 300, false), None);
         assert_eq!(
-            m.update(true, 100 + DEBOUNCE_MS, false),
-            Some(InputEvent::Start)
+            m.update(false, 300 + DEBOUNCE_MS, false),
+            Some(InputEvent::Start),
+            "START on the debounced release"
         );
-        assert_eq!(m.update(true, 200, false), None, "held: no repeat");
-        assert_eq!(m.update(false, 300, true), None);
-        assert_eq!(m.update(false, 400, true), None, "release emits nothing");
+        assert_eq!(m.update(false, 400, true), None, "released while running");
         // STOP fast path: the first LOW sample while running stops.
         assert_eq!(m.update(true, 500, true), Some(InputEvent::Stop));
         assert_eq!(m.update(true, 540, true), None, "held: no repeat");
@@ -191,22 +251,39 @@ mod tests {
     }
 
     #[test]
-    fn start_press_held_into_running_does_not_stop() {
+    fn long_press_emits_calibration_reset_once_and_no_start() {
         let mut m = released_mapper();
         assert_eq!(m.update(true, 100, false), None);
-        assert_eq!(m.update(true, 150, false), Some(InputEvent::Start));
-        // Still held while RUNNING (50 ms samples): no fast STOP.
-        for t in (200..=1000).step_by(50) {
-            assert_eq!(m.update(true, t, true), None, "held at {t} ms");
+        assert_eq!(m.update(true, 130, false), None, "pressed at 130");
+        for t in (150..130 + LONG_PRESS_MS).step_by(50) {
+            assert_eq!(m.update(true, t, false), None, "held at {t} ms");
         }
-        // One HIGH sample: release not settled yet, so the next LOW is
-        // still part of the same press.
-        assert_eq!(m.update(false, 1050, true), None);
-        assert_eq!(m.update(true, 1060, true), None);
-        // Debounced release, then the next LOW stops at once.
-        assert_eq!(m.update(false, 1100, true), None);
-        assert_eq!(m.update(false, 1150, true), None);
-        assert_eq!(m.update(true, 1200, true), Some(InputEvent::Stop));
+        assert_eq!(
+            m.update(true, 130 + LONG_PRESS_MS, false),
+            Some(InputEvent::CalibrationReset)
+        );
+        for t in (2200..3000).step_by(50) {
+            assert_eq!(m.update(true, t, false), None, "no repeat at {t} ms");
+        }
+        assert_eq!(m.update(false, 3000, false), None);
+        assert_eq!(m.update(false, 3100, false), None, "release: no START");
+        // The next short press starts normally.
+        assert_eq!(m.update(true, 3200, false), None);
+        assert_eq!(m.update(true, 3250, false), None);
+        assert_eq!(m.update(false, 3300, false), None);
+        assert_eq!(m.update(false, 3350, false), Some(InputEvent::Start));
+    }
+
+    #[test]
+    fn long_hold_while_running_is_just_one_stop() {
+        let mut m = released_mapper();
+        assert_eq!(m.update(true, 100, true), Some(InputEvent::Stop));
+        // Car now stopped, button still held for long: never a reset.
+        for t in (150..=4000).step_by(50) {
+            assert_eq!(m.update(true, t, false), None, "held at {t} ms");
+        }
+        assert_eq!(m.update(false, 4100, false), None);
+        assert_eq!(m.update(false, 4200, false), None, "release: no START");
     }
 
     #[test]
@@ -224,9 +301,11 @@ mod tests {
             assert_eq!(m.update(low, t, false), None, "bounce at {t} ms");
         }
         assert_eq!(m.update(false, 250, false), None, "release settles");
-        // A real debounced press afterwards starts again.
+        // A real short press afterwards starts again, on its release.
         assert_eq!(m.update(true, 300, false), None);
-        assert_eq!(m.update(true, 350, false), Some(InputEvent::Start));
+        assert_eq!(m.update(true, 350, false), None);
+        assert_eq!(m.update(false, 400, false), None);
+        assert_eq!(m.update(false, 450, false), Some(InputEvent::Start));
     }
 
     #[test]
@@ -350,8 +429,8 @@ mod tests {
     fn zero_debounce_reacts_on_the_first_sample() {
         let mut m = InputMapper::with_debounce(0);
         assert_eq!(m.update(false, 0, false), None, "boot release");
-        assert_eq!(m.update(true, 5, false), Some(InputEvent::Start));
-        assert_eq!(m.update(false, 10, true), None, "release");
+        assert_eq!(m.update(true, 5, false), None, "pressed");
+        assert_eq!(m.update(false, 10, false), Some(InputEvent::Start));
         assert_eq!(m.update(true, 15, true), Some(InputEvent::Stop));
     }
 
@@ -361,16 +440,18 @@ mod tests {
         assert_eq!(m.update(false, 0, false), None);
         assert_eq!(m.update(false, DEBOUNCE_MS, false), None, "boot release");
         assert_eq!(m.update(true, 100, false), None);
-        assert_eq!(m.update(true, 130, false), Some(InputEvent::Start));
-        assert_eq!(m.update(false, 200, true), None, "release while running");
-        assert_eq!(m.update(false, 230, true), None);
+        assert_eq!(m.update(true, 130, false), None);
+        assert_eq!(m.update(false, 200, false), None);
+        assert_eq!(m.update(false, 230, false), Some(InputEvent::Start));
         // STOP fast path: first LOW sample while running.
         assert_eq!(m.update(true, 300, true), Some(InputEvent::Stop));
         assert_eq!(m.update(true, 330, true), None, "held: no repeat");
         assert_eq!(m.update(false, 400, false), None, "release while stopped");
         assert_eq!(m.update(false, 430, false), None);
         assert_eq!(m.update(true, 500, false), None);
-        assert_eq!(m.update(true, 530, false), Some(InputEvent::Start));
+        assert_eq!(m.update(true, 530, false), None);
+        assert_eq!(m.update(false, 600, false), None);
+        assert_eq!(m.update(false, 630, false), Some(InputEvent::Start));
     }
 
     #[test]

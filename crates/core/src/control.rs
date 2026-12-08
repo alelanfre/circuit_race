@@ -218,6 +218,12 @@ impl Controller {
                 self.last_cmd_seq = self.seq.wrapping_sub(1);
                 self.sm.handle(StateEvent::Start);
             }
+            Some(InputEvent::CalibrationReset) => {
+                // Only emitted while not running: forget min/max and go back
+                // to IDLE, where the calibration is learned again.
+                self.calibration = Calibration::new(self.cfg.sensor_count);
+                self.sm.handle(StateEvent::Reset);
+            }
             None => {}
         }
 
@@ -339,12 +345,14 @@ mod tests {
         c.step(&inputs(0, false, None));
         c.step(&inputs(50, false, None));
         c.step(&inputs(100, true, None));
-        let out = c.step(&inputs(150, true, None));
+        c.step(&inputs(150, true, None));
+        c.step(&inputs(200, false, None));
+        let out = c.step(&inputs(250, false, None));
         assert_eq!(out.event, None);
         assert_eq!(out.refused, Some(RefusalReason::CalibrationInvalid));
         assert_eq!(out.state, RunState::Idle);
-        // Reported once per press, not on every held cycle.
-        assert_eq!(c.step(&inputs(200, true, None)).refused, None);
+        // Reported once per press, not on every following cycle.
+        assert_eq!(c.step(&inputs(300, false, None)).refused, None);
     }
 
     #[test]
@@ -356,6 +364,11 @@ mod tests {
         i.battery_mv = Some(3000);
         c.step(&i);
         i.now_ms = 150;
+        c.step(&i);
+        i.button_low = false;
+        i.now_ms = 200;
+        c.step(&i);
+        i.now_ms = 250;
         let out = c.step(&i);
         assert_eq!(out.refused, Some(RefusalReason::BatteryLow));
         assert_eq!(out.state, RunState::Idle);
@@ -384,13 +397,16 @@ mod tests {
         c.step(&inputs(0, false, None));
         c.step(&inputs(50, false, None));
         c.step(&inputs(100, true, None));
-        let out = c.step(&inputs(150, true, None));
+        c.step(&inputs(150, true, None));
+        c.step(&inputs(200, false, None));
+        // START fires on the debounced release (short press).
+        let out = c.step(&inputs(250, false, None));
         assert_eq!(out.event, Some(InputEvent::Start));
         assert_eq!(out.state, RunState::Running);
-        // START happened in the cycle with car seq 3, so seq 3 is the first
+        // START happened in the cycle with car seq 5, so seq 5 is the first
         // reply of the session.
-        c.step(&inputs(200, false, cmd(3, 0)));
-        (c, 250)
+        c.step(&inputs(300, false, cmd(5, 0)));
+        (c, 350)
     }
 
     #[test]
@@ -404,15 +420,15 @@ mod tests {
     #[test]
     fn follows_agent_speed() {
         let (mut c, t) = started();
-        let out = c.step(&inputs(t, false, cmd(4, 600)));
+        let out = c.step(&inputs(t, false, cmd(6, 600)));
         assert_eq!((out.speed, out.duty), (600, 600));
     }
 
     #[test]
     fn stale_command_counts_as_missed() {
         let (mut c, t) = started();
-        c.step(&inputs(t, false, cmd(4, 600)));
-        let out = c.step(&inputs(t + 50, false, cmd(4, 900)));
+        c.step(&inputs(t, false, cmd(6, 600)));
+        let out = c.step(&inputs(t + 50, false, cmd(6, 900)));
         assert_eq!(out.speed, 600);
         assert_eq!(out.watchdog, WatchdogStatus::Holding { missed: 1 });
     }
@@ -420,7 +436,7 @@ mod tests {
     #[test]
     fn agent_silence_holds_ramps_and_stops() {
         let (mut c, mut t) = started();
-        c.step(&inputs(t, false, cmd(4, 1000)));
+        c.step(&inputs(t, false, cmd(6, 1000)));
         let mut last = c.step(&inputs(t, false, None));
         for _ in 1..(HOLD_CYCLES + RAMP_CYCLES) {
             t += 50;
@@ -434,10 +450,10 @@ mod tests {
     #[test]
     fn button_stop_is_immediate() {
         let (mut c, t) = started();
-        c.step(&inputs(t, false, cmd(4, 1000)));
-        c.step(&inputs(t + 50, false, cmd(5, 1000)));
+        c.step(&inputs(t, false, cmd(6, 1000)));
+        c.step(&inputs(t + 50, false, cmd(7, 1000)));
         // First LOW sample while running: STOP in this very step.
-        let out = c.step(&inputs(t + 100, true, cmd(6, 1000)));
+        let out = c.step(&inputs(t + 100, true, cmd(8, 1000)));
         assert_eq!(out.event, Some(InputEvent::Stop));
         assert_eq!(out.refused, None);
         assert_eq!((out.state, out.duty), (RunState::Stopped, 0));
@@ -446,8 +462,8 @@ mod tests {
     #[test]
     fn brownout_is_immediate() {
         let (mut c, t) = started();
-        c.step(&inputs(t, false, cmd(4, 1000)));
-        let mut i = inputs(t + 50, false, cmd(5, 1000));
+        c.step(&inputs(t, false, cmd(6, 1000)));
+        let mut i = inputs(t + 50, false, cmd(7, 1000));
         i.battery_mv = Some(3000);
         let out = c.step(&i);
         assert_eq!(out.stop_reason, Some(StopReason::Brownout));
@@ -461,7 +477,7 @@ mod tests {
             t,
             false,
             Some(Command {
-                seq: 4,
+                seq: 6,
                 speed: 800,
                 flags: crate::protocol::flags::STOP,
             }),
@@ -557,13 +573,20 @@ mod tests {
             self.step(false, battery_mv, speed);
         }
 
-        /// Full debounced press: 2 released steps, then low until the event
-        /// fires (30 ms debounce < 2 low steps). Returns the output of the
-        /// step in which the press completed.
+        /// Full short press: 2 released steps, then 2 low steps (30 ms
+        /// debounce < 2 steps). While running the first low step is the STOP
+        /// (fast path); otherwise START fires on the debounced release, so 2
+        /// released steps follow. Returns the output of the last step.
         fn press(&mut self, battery_mv: Option<u16>, speed: Option<u16>) -> ControlOutput {
             self.release(battery_mv, speed);
+            let running = self.c.state() == RunState::Running;
             self.step(true, battery_mv, speed);
-            self.step(true, battery_mv, speed)
+            let out = self.step(true, battery_mv, speed);
+            if running {
+                return out;
+            }
+            self.step(false, battery_mv, speed);
+            self.step(false, battery_mv, speed)
         }
 
         /// Boot, press START with a healthy battery, assert RUNNING.
@@ -690,18 +713,52 @@ mod tests {
     }
 
     #[test]
-    fn start_press_held_into_running_does_not_stop() {
+    fn short_press_starts_only_on_release() {
         let mut s = Sim::new();
         s.release(GOOD_MV, None);
-        s.step(true, GOOD_MV, None);
-        let out = s.step(true, GOOD_MV, None);
-        assert_eq!(out.event, Some(InputEvent::Start));
-        // Button still held after START: the car keeps running.
-        for _ in 0..10 {
-            let out = s.step(true, GOOD_MV, Some(600));
+        // Held for 1 s (under LONG_PRESS_MS): still IDLE, no event.
+        for _ in 0..20 {
+            let out = s.step(true, GOOD_MV, None);
             assert_eq!(out.event, None);
-            assert_eq!((out.state, out.duty), (RunState::Running, 600));
+            assert_eq!(out.state, RunState::Idle);
         }
+        assert_eq!(s.step(false, GOOD_MV, None).event, None);
+        let out = s.step(false, GOOD_MV, None);
+        assert_eq!(out.event, Some(InputEvent::Start));
+        assert_eq!(out.state, RunState::Running);
+    }
+
+    #[test]
+    fn long_press_resets_calibration_and_returns_to_idle() {
+        let mut s = Sim::running();
+        s.press(GOOD_MV, None); // STOP
+        assert_eq!(s.c.state(), RunState::Stopped);
+        assert!(s.c.calibration().is_valid());
+        s.release(GOOD_MV, None);
+        // Hold 2.5 s while STOPPED: one CalibrationReset, never a START.
+        let mut resets = 0;
+        for _ in 0..50 {
+            let out = s.step(true, GOOD_MV, None);
+            if out.event == Some(InputEvent::CalibrationReset) {
+                resets += 1;
+                assert_eq!(out.state, RunState::Idle);
+                assert_eq!(out.stop_reason, None);
+            }
+            assert_ne!(out.event, Some(InputEvent::Start));
+        }
+        assert_eq!(resets, 1);
+        assert!(!s.c.calibration().is_valid(), "calibration forgotten");
+        // The release after a long press does not START.
+        s.step(false, GOOD_MV, None);
+        let out = s.step(false, GOOD_MV, None);
+        assert_eq!(out.event, None);
+        assert_eq!(out.state, RunState::Idle);
+        // A new sweep in IDLE makes calibration valid again.
+        s.sensors = [0, 0, 0];
+        s.step(false, GOOD_MV, None);
+        s.sensors = [3000, 3000, 3000];
+        s.step(false, GOOD_MV, None);
+        assert!(s.c.calibration().is_valid());
     }
 
     // (6) Brownout.
@@ -800,14 +857,14 @@ mod tests {
 
     #[test]
     fn duplicate_or_older_stop_in_session_still_stops_at_once() {
-        // Session floor is car seq 3 (START cycle); seq 5 is accepted first.
-        for stop_seq in [5, 4] {
+        // Session floor is car seq 5 (START cycle); seq 7 is accepted first.
+        for stop_seq in [7, 6] {
             let mut s = Sim::running();
-            assert_eq!(s.c.start_seq, 3);
-            // Echo replies to snapshots 3 and 4 so that snapshot 5 has been sent.
+            assert_eq!(s.c.start_seq, 5);
+            // Echo replies to snapshots 5 and 6 so that snapshot 7 has been sent.
             s.step(false, GOOD_MV, Some(600));
             s.step(false, GOOD_MV, Some(600));
-            let out = s.step_cmd(false, GOOD_MV, cmd(5, 600));
+            let out = s.step_cmd(false, GOOD_MV, cmd(7, 600));
             assert_eq!(out.speed, 600);
             let out = s.step_cmd(false, GOOD_MV, stop_cmd(stop_seq));
             assert_eq!(out.duty, 0, "stop seq {stop_seq}");
@@ -822,10 +879,12 @@ mod tests {
         let mut s = Sim::new();
         s.release(GOOD_MV, None);
         s.step(true, GOOD_MV, None);
-        // START completes in this cycle while the agent's reply to the previous
-        // (IDLE) snapshot carries the STOP flag.
+        s.step(true, GOOD_MV, None);
+        s.step(false, GOOD_MV, None);
+        // START completes (on release) in this cycle while the agent's reply
+        // to the previous (IDLE) snapshot carries the STOP flag.
         let pre_start = s.last_car_seq;
-        let out = s.step_cmd(true, GOOD_MV, stop_cmd(pre_start));
+        let out = s.step_cmd(false, GOOD_MV, stop_cmd(pre_start));
         assert_eq!(out.event, Some(InputEvent::Start));
         assert_eq!(out.state, RunState::Running);
         // The same stale reply arriving late again is still ignored.
@@ -849,15 +908,15 @@ mod tests {
     #[test]
     fn duplicate_and_older_seq_count_as_missed() {
         let mut s = Sim::running();
-        // Echo replies to snapshots 3..=9 so that snapshot 10 has been sent.
-        for _ in 3..=9 {
+        // Echo replies to snapshots 5..=11 so that snapshot 12 has been sent.
+        for _ in 5..=11 {
             s.step(false, GOOD_MV, Some(600));
         }
-        s.step_cmd(false, GOOD_MV, cmd(10, 600));
-        let out = s.step_cmd(false, GOOD_MV, cmd(10, 900));
+        s.step_cmd(false, GOOD_MV, cmd(12, 600));
+        let out = s.step_cmd(false, GOOD_MV, cmd(12, 900));
         assert_eq!(out.watchdog, WatchdogStatus::Holding { missed: 1 });
         assert_eq!(out.speed, 600);
-        let out = s.step_cmd(false, GOOD_MV, cmd(9, 900));
+        let out = s.step_cmd(false, GOOD_MV, cmd(11, 900));
         assert_eq!(out.watchdog, WatchdogStatus::Holding { missed: 2 });
         assert_eq!(out.speed, 600);
     }
@@ -865,8 +924,8 @@ mod tests {
     #[test]
     fn seq_wraparound_is_accepted() {
         let mut s = Sim::new();
-        // START lands on car seq u32::MAX - 2 (press takes 4 steps).
-        s.c.seq = u32::MAX - 5;
+        // START lands on car seq u32::MAX - 2 (press takes 6 steps).
+        s.c.seq = u32::MAX - 7;
         assert_eq!(s.press(GOOD_MV, None).state, RunState::Running);
         assert_eq!(s.c.start_seq, u32::MAX - 2);
         // Each reply echoes the snapshot sent in the previous cycle.
@@ -1032,6 +1091,9 @@ mod tests {
         }
         assert_eq!(s.step(true, GOOD_MV, None).event, None); // low since t=150
         assert_eq!(s.step(true, GOOD_MV, None).event, None); // 50 ms < 100
-        assert_eq!(s.step(true, GOOD_MV, None).event, Some(InputEvent::Start));
+        assert_eq!(s.step(true, GOOD_MV, None).event, None); // pressed at t=250
+        assert_eq!(s.step(false, GOOD_MV, None).event, None); // high since t=300
+        assert_eq!(s.step(false, GOOD_MV, None).event, None); // 50 ms < 100
+        assert_eq!(s.step(false, GOOD_MV, None).event, Some(InputEvent::Start));
     }
 }

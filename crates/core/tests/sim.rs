@@ -107,26 +107,24 @@ impl Sim {
         assert!(self.ctl.calibration().is_valid());
     }
 
-    /// Press long enough to pass the debounce, then release. If `feed` is
-    /// set, a fresh command at that speed is sent on every cycle. Returns the
-    /// output of the cycle that produced the button event.
+    /// Short press: press long enough to pass the debounce, then release.
+    /// A STOP fires on the press (while running), a START on the release.
+    /// If `feed` is set, a fresh command at that speed is sent on every
+    /// cycle. Returns the output of the cycle that produced the one event.
     fn click(&mut self, feed: Option<u16>) -> ControlOutput {
-        self.button_low = true;
         let mut event_out = None;
-        for _ in 0..DEBOUNCE_CYCLES {
-            let c = feed.map(|s| self.cmd(s));
-            let out = self.tick(c);
-            if out.event.is_some() {
-                event_out = Some(out);
+        for low in [true, false] {
+            self.button_low = low;
+            for _ in 0..DEBOUNCE_CYCLES {
+                let c = feed.map(|s| self.cmd(s));
+                let out = self.tick(c);
+                if out.event.is_some() {
+                    assert!(event_out.is_none(), "one click, one event");
+                    event_out = Some(out);
+                }
             }
         }
-        self.button_low = false;
-        for _ in 0..DEBOUNCE_CYCLES {
-            let c = feed.map(|s| self.cmd(s));
-            let out = self.tick(c);
-            assert_eq!(out.event, None, "release must not produce an event");
-        }
-        event_out.expect("press produced no event")
+        event_out.expect("click produced no event")
     }
 
     /// Boot, calibrate and START; leaves the car Running with no command yet.
@@ -289,9 +287,9 @@ fn restart_after_stop_needs_fresh_commands() {
     assert_eq!(out.event, Some(InputEvent::Start));
     assert_eq!(out.state, RunState::Running);
     assert_eq!(out.speed, 0);
-    // click() already ran DEBOUNCE_CYCLES release cycles after the Start
-    // cycle itself: count the misses so far and expect timeout on the 16th.
-    let mut missed = 1 + DEBOUNCE_CYCLES;
+    // START fires on the last release cycle of click(), so only the Start
+    // cycle itself has been missed so far; expect the timeout on the 16th.
+    let mut missed = 1;
     let mut last = out;
     while missed < usize::from(HOLD_CYCLES + RAMP_CYCLES) {
         last = sim.tick(None);
