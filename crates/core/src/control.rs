@@ -1,0 +1,944 @@
+//! The main-loop body minus hardware.
+//!
+//! Firmware loop (20 Hz):
+//! 1. Read button, IR sensors, battery and the agent command received since
+//!    the last cycle (if any) into [`ControlInputs`].
+//! 2. `let out = controller.step(&inputs);`
+//! 3. Apply `out.duty` to the motor.
+//! 4. Send `out.car_state` to the agent.
+//!
+//! Precedence inside [`Controller::step`], highest first: brownout, physical
+//! button, agent STOP flag, watchdog expiry, agent speed.
+//!
+//! Command sequencing: every [`Command`] must echo the `seq` of the
+//! [`CarState`] it answers. On START the controller records the car's own
+//! `seq` of that cycle as the session floor (`start_seq`):
+//! - replies to snapshots produced before START (`seq < start_seq`, serial
+//!   arithmetic) are ignored entirely, so a late reply from a previous session
+//!   can neither drive nor re-stop the car;
+//! - a STOP flag from the current session is honored even if its seq is a
+//!   duplicate or out of order (stopping is always the safe side);
+//! - a speed is used only if its seq is strictly newer than the last accepted
+//!   one, otherwise the cycle counts as missed for the watchdog.
+
+use crate::input_map::{InputEvent, InputMapper, DEBOUNCE_MS};
+use crate::line::{line_position, Calibration, MAX_SENSORS};
+use crate::motor::{clamp_speed, speed_to_duty};
+use crate::protocol::{CarState, Command, PROTOCOL_VERSION};
+use crate::state::{RunState, StateEvent, StateMachine, StopReason};
+use crate::watchdog::{SpeedWatchdog, WatchdogStatus, HOLD_CYCLES, RAMP_CYCLES};
+
+/// Control period in milliseconds (20 Hz decision rate, SOFTWARE.md).
+pub const CONTROL_PERIOD_MS: u32 = 50;
+
+/// Default logic-rail brownout threshold (mV). The 1S LiPo feeds a buck-boost
+/// to 3.3 V; below 3300 mV the cell is near empty and the regulator margin
+/// is gone, so the car stops.
+pub const BROWNOUT_MV: u16 = 3300;
+
+/// Half of the u32 sequence space (2^31 - 1). A command whose forward distance
+/// from the last accepted seq is within this range is "newer"; anything
+/// further is treated as old (RFC 1982 serial-number comparison).
+const SEQ_HALF_RANGE: u32 = u32::MAX / 2;
+
+/// Tunables for [`Controller`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControllerConfig {
+    /// Duty value that means 100 % (from [`crate::traits::MotorOutput::max_duty`]).
+    pub duty_max: u16,
+    /// Number of IR sensors fitted (clamped to [`MAX_SENSORS`]).
+    pub sensor_count: usize,
+    /// Watchdog hold cycles.
+    pub hold_cycles: u16,
+    /// Watchdog ramp cycles.
+    pub ramp_cycles: u16,
+    /// Button debounce time (ms).
+    pub debounce_ms: u64,
+    /// Brownout threshold (mV); a measured battery below this stops the car.
+    pub brownout_mv: u16,
+}
+
+impl ControllerConfig {
+    /// Defaults for the given motor duty range and sensor count.
+    pub const fn new(duty_max: u16, sensor_count: usize) -> Self {
+        Self {
+            duty_max,
+            sensor_count,
+            hold_cycles: HOLD_CYCLES,
+            ramp_cycles: RAMP_CYCLES,
+            debounce_ms: DEBOUNCE_MS,
+            brownout_mv: BROWNOUT_MV,
+        }
+    }
+}
+
+/// Everything the controller needs for one cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlInputs<'a> {
+    /// Monotonic time (ms).
+    pub now_ms: u64,
+    /// Raw START/STOP button level (`true` = pressed / pin low).
+    pub button_low: bool,
+    /// Raw IR readings, left to right.
+    pub raw_sensors: &'a [u16],
+    /// Logic battery voltage, `None` if not measured.
+    pub battery_mv: Option<u16>,
+    /// Agent command received since the previous cycle, `None` if missed.
+    pub command: Option<Command>,
+}
+
+/// Result of one cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlOutput {
+    /// Duty to apply to the motor (`0..=duty_max`).
+    pub duty: u16,
+    /// Speed after the watchdog (`0..=1000`).
+    pub speed: u16,
+    /// Run state after this cycle.
+    pub state: RunState,
+    /// Why the car is stopped, if it is.
+    pub stop_reason: Option<StopReason>,
+    /// Watchdog status after this cycle.
+    pub watchdog: WatchdogStatus,
+    /// Button event handled this cycle, if any. A START refused because the
+    /// measured battery is below the brownout threshold is reported as `None`.
+    pub event: Option<InputEvent>,
+    /// Snapshot to send to the agent.
+    pub car_state: CarState,
+}
+
+/// Pure controller: owns all non-hardware state of the car.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Controller {
+    cfg: ControllerConfig,
+    input: InputMapper,
+    sm: StateMachine,
+    wd: SpeedWatchdog,
+    calibration: Calibration,
+    seq: u32,
+    /// Car `seq` of the cycle in which the current RUNNING session started.
+    start_seq: u32,
+    /// Seq of the last accepted speed command (`start_seq - 1` right after START).
+    last_cmd_seq: u32,
+}
+
+impl Controller {
+    /// New controller in IDLE with motor duty 0.
+    pub const fn new(cfg: ControllerConfig) -> Self {
+        let mut wd = SpeedWatchdog::with_limits(cfg.hold_cycles, cfg.ramp_cycles);
+        wd.cut();
+        Self {
+            cfg,
+            input: InputMapper::with_debounce(cfg.debounce_ms),
+            sm: StateMachine::new(),
+            wd,
+            calibration: Calibration::new(cfg.sensor_count),
+            seq: 0,
+            start_seq: 0,
+            last_cmd_seq: u32::MAX,
+        }
+    }
+
+    /// Current run state.
+    pub const fn state(&self) -> RunState {
+        self.sm.state()
+    }
+
+    /// Sensor calibration (auto-updated while IDLE).
+    pub const fn calibration(&self) -> &Calibration {
+        &self.calibration
+    }
+
+    /// Mutable calibration, e.g. to load stored values.
+    pub fn calibration_mut(&mut self) -> &mut Calibration {
+        &mut self.calibration
+    }
+
+    /// Run one control cycle.
+    pub fn step(&mut self, inputs: &ControlInputs<'_>) -> ControlOutput {
+        // Whether the car was running when this cycle began. The button is
+        // interpreted against this, so a press that arrives in the same cycle
+        // as a brownout stop is still a STOP press, never a START.
+        let was_running = self.sm.state() == RunState::Running;
+
+        // 1. Brownout: immediate cut, highest priority.
+        if let Some(mv) = inputs.battery_mv {
+            if mv < self.cfg.brownout_mv && self.sm.state() == RunState::Running {
+                self.wd.cut();
+                self.sm.handle(StateEvent::Stop(StopReason::Brownout));
+            }
+        }
+
+        // 2. Physical button. While running, the first LOW sample is a STOP
+        // (fast path in `InputMapper`, no debounce wait). It is judged against
+        // `was_running`, so a press landing in the brownout cycle is a STOP
+        // (the stop reason stays `Brownout`: the state machine keeps the first
+        // reason) and the held press cannot turn into a START when the battery
+        // recovers. A START is refused while a measured battery is below the
+        // brownout threshold; the press is consumed by the debouncer and
+        // `event` is reported as `None` for it.
+        let low_battery = inputs
+            .battery_mv
+            .is_some_and(|mv| mv < self.cfg.brownout_mv);
+        let mut event = self
+            .input
+            .update(inputs.button_low, inputs.now_ms, was_running);
+        if event == Some(InputEvent::Start) && low_battery {
+            event = None;
+        }
+        match event {
+            Some(InputEvent::Stop) => {
+                self.wd.cut();
+                self.sm.handle(StateEvent::Stop(StopReason::Button));
+            }
+            Some(InputEvent::Start) => {
+                self.wd.reset();
+                // Session floor: only replies to this cycle's snapshot or later
+                // ones count. `self.seq` is the seq of the CarState built below.
+                self.start_seq = self.seq;
+                self.last_cmd_seq = self.seq.wrapping_sub(1);
+                self.sm.handle(StateEvent::Start);
+            }
+            None => {}
+        }
+
+        // 3. Agent command + watchdog, only while running.
+        let mut speed = 0;
+        if self.sm.state() == RunState::Running {
+            // Drop replies to snapshots from before START.
+            let current = inputs.command.filter(|c| self.in_session(c.seq));
+            if current.is_some_and(|c| c.is_stop()) {
+                // STOP is honored even if duplicate / out of order.
+                self.wd.cut();
+                self.sm.handle(StateEvent::Stop(StopReason::AgentStop));
+            } else {
+                let fresh = current.filter(|c| self.is_newer(c.seq));
+                if let Some(c) = fresh {
+                    self.last_cmd_seq = c.seq;
+                }
+                speed = self.wd.tick(fresh.map(|c| clamp_speed(c.speed)));
+                if self.wd.is_expired() {
+                    self.sm.handle(StateEvent::Stop(StopReason::AgentTimeout));
+                    speed = 0;
+                }
+            }
+        }
+
+        // 4. Sensors: calibrate while idle, then normalize and locate the line.
+        if self.sm.state() == RunState::Idle {
+            self.calibration.observe(inputs.raw_sensors);
+        }
+        let mut sensors = [0u16; MAX_SENSORS];
+        let n = self.calibration.normalize(inputs.raw_sensors, &mut sensors);
+        let line = line_position(&sensors[..n]);
+
+        let car_state = CarState {
+            version: PROTOCOL_VERSION,
+            seq: self.seq,
+            line_position: line,
+            sensors,
+            sensor_count: n as u8,
+            speed,
+            battery_mv: inputs.battery_mv.unwrap_or(0),
+            state: self.sm.state(),
+        };
+        self.seq = self.seq.wrapping_add(1);
+
+        ControlOutput {
+            duty: speed_to_duty(speed, self.cfg.duty_max),
+            speed,
+            state: self.sm.state(),
+            stop_reason: self.sm.stop_reason(),
+            watchdog: self.wd.status(),
+            event,
+            car_state,
+        }
+    }
+
+    /// `true` if `seq` answers a snapshot produced in the current RUNNING
+    /// session, i.e. at or after `start_seq` (serial arithmetic: distance
+    /// `seq - start_seq` mod 2^32 in `0..=SEQ_HALF_RANGE`).
+    fn in_session(&self, seq: u32) -> bool {
+        seq.wrapping_sub(self.start_seq) <= SEQ_HALF_RANGE
+    }
+
+    /// `true` if `seq` is newer than the last accepted command (right after
+    /// START that is `start_seq - 1`, so the reply to the START snapshot is
+    /// the first one accepted). Serial-number arithmetic (RFC 1982 style): the
+    /// distance `seq - last` (mod 2^32) must be in `1..=SEQ_HALF_RANGE`, so
+    /// the comparison keeps working across the u32 wraparound. A distance of 0
+    /// is a duplicate; a distance above half the range means "older".
+    fn is_newer(&self, seq: u32) -> bool {
+        let distance = seq.wrapping_sub(self.last_cmd_seq);
+        (1..=SEQ_HALF_RANGE).contains(&distance)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DUTY_MAX: u16 = 1000;
+
+    fn inputs(now_ms: u64, button_low: bool, command: Option<Command>) -> ControlInputs<'static> {
+        ControlInputs {
+            now_ms,
+            button_low,
+            raw_sensors: &[0, 0, 0],
+            battery_mv: Some(3900),
+            command,
+        }
+    }
+
+    fn cmd(seq: u32, speed: u16) -> Option<Command> {
+        Some(Command {
+            seq,
+            speed,
+            flags: 0,
+        })
+    }
+
+    fn started() -> (Controller, u64) {
+        let mut c = Controller::new(ControllerConfig::new(DUTY_MAX, 3));
+        c.step(&inputs(0, false, None));
+        c.step(&inputs(50, false, None));
+        c.step(&inputs(100, true, None));
+        let out = c.step(&inputs(150, true, None));
+        assert_eq!(out.event, Some(InputEvent::Start));
+        assert_eq!(out.state, RunState::Running);
+        // START happened in the cycle with car seq 3, so seq 3 is the first
+        // reply of the session.
+        c.step(&inputs(200, false, cmd(3, 0)));
+        (c, 250)
+    }
+
+    #[test]
+    fn boots_idle_with_zero_duty() {
+        let mut c = Controller::new(ControllerConfig::new(DUTY_MAX, 3));
+        let out = c.step(&inputs(0, false, cmd(1, 1000)));
+        assert_eq!(out.state, RunState::Idle);
+        assert_eq!(out.duty, 0);
+    }
+
+    #[test]
+    fn follows_agent_speed() {
+        let (mut c, t) = started();
+        let out = c.step(&inputs(t, false, cmd(4, 600)));
+        assert_eq!((out.speed, out.duty), (600, 600));
+    }
+
+    #[test]
+    fn stale_command_counts_as_missed() {
+        let (mut c, t) = started();
+        c.step(&inputs(t, false, cmd(5, 600)));
+        let out = c.step(&inputs(t + 50, false, cmd(5, 900)));
+        assert_eq!(out.speed, 600);
+        assert_eq!(out.watchdog, WatchdogStatus::Holding { missed: 1 });
+    }
+
+    #[test]
+    fn agent_silence_holds_ramps_and_stops() {
+        let (mut c, mut t) = started();
+        c.step(&inputs(t, false, cmd(4, 1000)));
+        let mut last = c.step(&inputs(t, false, None));
+        for _ in 1..(HOLD_CYCLES + RAMP_CYCLES) {
+            t += 50;
+            last = c.step(&inputs(t, false, None));
+        }
+        assert_eq!(last.state, RunState::Stopped);
+        assert_eq!(last.stop_reason, Some(StopReason::AgentTimeout));
+        assert_eq!(last.duty, 0);
+    }
+
+    #[test]
+    fn button_stop_is_immediate() {
+        let (mut c, t) = started();
+        c.step(&inputs(t, false, cmd(4, 1000)));
+        c.step(&inputs(t + 50, false, cmd(5, 1000)));
+        // First LOW sample while running: STOP in this very step.
+        let out = c.step(&inputs(t + 100, true, cmd(6, 1000)));
+        assert_eq!(out.event, Some(InputEvent::Stop));
+        assert_eq!((out.state, out.duty), (RunState::Stopped, 0));
+    }
+
+    #[test]
+    fn brownout_is_immediate() {
+        let (mut c, t) = started();
+        c.step(&inputs(t, false, cmd(4, 1000)));
+        let mut i = inputs(t + 50, false, cmd(5, 1000));
+        i.battery_mv = Some(3000);
+        let out = c.step(&i);
+        assert_eq!(out.stop_reason, Some(StopReason::Brownout));
+        assert_eq!(out.duty, 0);
+    }
+
+    #[test]
+    fn agent_stop_flag_stops() {
+        let (mut c, t) = started();
+        let out = c.step(&inputs(
+            t,
+            false,
+            Some(Command {
+                seq: 4,
+                speed: 800,
+                flags: crate::protocol::flags::STOP,
+            }),
+        ));
+        assert_eq!(out.stop_reason, Some(StopReason::AgentStop));
+        assert_eq!(out.duty, 0);
+    }
+
+    #[test]
+    fn seq_increments() {
+        let mut c = Controller::new(ControllerConfig::new(DUTY_MAX, 3));
+        let a = c.step(&inputs(0, false, None)).car_state.seq;
+        let b = c.step(&inputs(50, false, None)).car_state.seq;
+        assert_eq!(b, a + 1);
+    }
+
+    // ---- Scripted-simulation helpers (50 ms per step, CONTROL_PERIOD_MS) ----
+
+    const STEP_MS: u64 = CONTROL_PERIOD_MS as u64;
+    /// Battery level that is healthy (above the 3300 mV brownout threshold).
+    const GOOD_MV: Option<u16> = Some(3900);
+
+    struct Sim {
+        c: Controller,
+        t: u64,
+        /// `car_state.seq` of the previous step; commands echo it, exactly
+        /// like the firmware loop (reply to step k-1 is fed into step k).
+        last_car_seq: u32,
+        sensors: [u16; 3],
+    }
+
+    fn stop_cmd(seq: u32) -> Option<Command> {
+        Some(Command {
+            seq,
+            speed: 900,
+            flags: crate::protocol::flags::STOP,
+        })
+    }
+
+    impl Sim {
+        fn with(cfg: ControllerConfig) -> Self {
+            Self {
+                c: Controller::new(cfg),
+                t: 0,
+                last_car_seq: 0,
+                sensors: [0; 3],
+            }
+        }
+
+        fn new() -> Self {
+            Self::with(ControllerConfig::new(DUTY_MAX, 3))
+        }
+
+        /// One step with an explicit (possibly absent) command.
+        fn step_cmd(
+            &mut self,
+            button_low: bool,
+            battery_mv: Option<u16>,
+            command: Option<Command>,
+        ) -> ControlOutput {
+            let sensors = self.sensors;
+            let out = self.c.step(&ControlInputs {
+                now_ms: self.t,
+                button_low,
+                raw_sensors: &sensors,
+                battery_mv,
+                command,
+            });
+            self.t += STEP_MS;
+            self.last_car_seq = out.car_state.seq;
+            out
+        }
+
+        /// One step with a command echoing the previous snapshot if `speed` is `Some`.
+        fn step(
+            &mut self,
+            button_low: bool,
+            battery_mv: Option<u16>,
+            speed: Option<u16>,
+        ) -> ControlOutput {
+            let seq = self.last_car_seq;
+            let command = speed.map(|speed| Command {
+                seq,
+                speed,
+                flags: 0,
+            });
+            self.step_cmd(button_low, battery_mv, command)
+        }
+
+        /// Steps with the button released (long enough to settle the debouncer).
+        fn release(&mut self, battery_mv: Option<u16>, speed: Option<u16>) {
+            self.step(false, battery_mv, speed);
+            self.step(false, battery_mv, speed);
+        }
+
+        /// Full debounced press: 2 released steps, then low until the event
+        /// fires (30 ms debounce < 2 low steps). Returns the output of the
+        /// step in which the press completed.
+        fn press(&mut self, battery_mv: Option<u16>, speed: Option<u16>) -> ControlOutput {
+            self.release(battery_mv, speed);
+            self.step(true, battery_mv, speed);
+            self.step(true, battery_mv, speed)
+        }
+
+        /// Boot, press START with a healthy battery, assert RUNNING.
+        fn running() -> Self {
+            let mut s = Self::new();
+            let out = s.press(GOOD_MV, None);
+            assert_eq!(out.event, Some(InputEvent::Start));
+            assert_eq!(out.state, RunState::Running);
+            s
+        }
+    }
+
+    // (1) Boot state.
+    #[test]
+    fn boots_expired_and_ignores_commands() {
+        let mut s = Sim::new();
+        for _ in 0..5 {
+            let out = s.step(false, GOOD_MV, Some(1000));
+            assert_eq!(out.state, RunState::Idle);
+            assert_eq!(out.duty, 0);
+            assert_eq!(out.watchdog, WatchdogStatus::Expired);
+        }
+    }
+
+    #[test]
+    fn button_held_from_boot_never_starts() {
+        let mut s = Sim::new();
+        // 2 s of low level = 40 steps.
+        for _ in 0..40 {
+            let out = s.step(true, GOOD_MV, Some(1000));
+            assert_eq!(out.event, None);
+            assert_eq!(out.state, RunState::Idle);
+            assert_eq!(out.duty, 0);
+            assert_eq!(out.watchdog, WatchdogStatus::Expired);
+        }
+    }
+
+    // (2) Commands ignored while IDLE / STOPPED.
+    #[test]
+    fn commands_ignored_while_stopped() {
+        let mut s = Sim::running();
+        s.step(false, GOOD_MV, Some(800));
+        let out = s.press(GOOD_MV, Some(800));
+        assert_eq!(out.state, RunState::Stopped);
+        for _ in 0..5 {
+            let out = s.step(false, GOOD_MV, Some(1000));
+            assert_eq!(out.state, RunState::Stopped);
+            assert_eq!(out.duty, 0);
+        }
+    }
+
+    // (3) Clamping and zero speed.
+    #[test]
+    fn speed_above_max_is_clamped_to_full_duty() {
+        let mut s = Sim::with(ControllerConfig::new(1023, 3));
+        s.press(GOOD_MV, None);
+        let out = s.step(false, GOOD_MV, Some(5000));
+        assert_eq!((out.speed, out.duty), (1000, 1023));
+    }
+
+    #[test]
+    fn zero_speed_command_keeps_running() {
+        let mut s = Sim::running();
+        s.step(false, GOOD_MV, Some(700));
+        let out = s.step(false, GOOD_MV, Some(0));
+        assert_eq!((out.duty, out.state), (0, RunState::Running));
+        assert_eq!(out.watchdog, WatchdogStatus::Fresh);
+    }
+
+    // (4) Hold, ramp, expire, restart only by physical START.
+    #[test]
+    fn watchdog_hold_ramp_zero_then_needs_physical_start() {
+        let mut s = Sim::running();
+        let out = s.step(false, GOOD_MV, Some(1000));
+        assert_eq!(out.duty, 1000);
+        for _ in 0..HOLD_CYCLES {
+            let out = s.step(false, GOOD_MV, None);
+            assert_eq!(out.duty, 1000);
+            assert_eq!(out.state, RunState::Running);
+        }
+        let mut prev = 1000;
+        for _ in 0..(RAMP_CYCLES - 1) {
+            let out = s.step(false, GOOD_MV, None);
+            assert!(out.duty > 0 && out.duty < prev, "ramp must decrease");
+            assert_eq!(out.state, RunState::Running);
+            prev = out.duty;
+        }
+        let out = s.step(false, GOOD_MV, None);
+        assert_eq!(out.duty, 0);
+        assert_eq!(out.state, RunState::Stopped);
+        assert_eq!(out.stop_reason, Some(StopReason::AgentTimeout));
+
+        // A fresh command alone does not restart.
+        let out = s.step(false, GOOD_MV, Some(1000));
+        assert_eq!((out.state, out.duty), (RunState::Stopped, 0));
+
+        // Physical START restarts; commands work again.
+        let out = s.press(GOOD_MV, None);
+        assert_eq!(out.state, RunState::Running);
+        assert_eq!(out.stop_reason, None);
+        let out = s.step(false, GOOD_MV, Some(500));
+        assert_eq!(out.duty, 500);
+    }
+
+    // (5) Instant cut on button STOP.
+    #[test]
+    fn button_stop_cuts_in_the_same_step() {
+        let mut s = Sim::running();
+        s.release(GOOD_MV, Some(1000));
+        let out = s.step(false, GOOD_MV, Some(1000));
+        assert_eq!(out.duty, 1000);
+        // A single LOW sample (one 50 ms cycle) is enough: no debounce wait.
+        let out = s.step(true, GOOD_MV, Some(1000));
+        assert_eq!(out.event, Some(InputEvent::Stop));
+        assert_eq!(out.duty, 0);
+        assert_eq!(out.stop_reason, Some(StopReason::Button));
+        assert_eq!(out.watchdog, WatchdogStatus::Expired);
+        // Holding the button does not restart the car.
+        let out = s.step(true, GOOD_MV, Some(1000));
+        assert_eq!(
+            (out.event, out.state, out.duty),
+            (None, RunState::Stopped, 0)
+        );
+    }
+
+    #[test]
+    fn start_press_held_into_running_does_not_stop() {
+        let mut s = Sim::new();
+        s.release(GOOD_MV, None);
+        s.step(true, GOOD_MV, None);
+        let out = s.step(true, GOOD_MV, None);
+        assert_eq!(out.event, Some(InputEvent::Start));
+        // Button still held after START: the car keeps running.
+        for _ in 0..10 {
+            let out = s.step(true, GOOD_MV, Some(600));
+            assert_eq!(out.event, None);
+            assert_eq!((out.state, out.duty), (RunState::Running, 600));
+        }
+    }
+
+    // (6) Brownout.
+    #[test]
+    fn brownout_threshold_is_exclusive() {
+        let mut s = Sim::running();
+        let out = s.step(false, Some(BROWNOUT_MV), Some(1000));
+        assert_eq!((out.state, out.duty), (RunState::Running, 1000));
+        let out = s.step(false, Some(BROWNOUT_MV - 1), Some(1000));
+        assert_eq!(out.duty, 0);
+        assert_eq!(out.state, RunState::Stopped);
+        assert_eq!(out.stop_reason, Some(StopReason::Brownout));
+    }
+
+    #[test]
+    fn brownout_while_idle_does_nothing() {
+        let mut s = Sim::new();
+        let out = s.step(false, Some(3000), None);
+        assert_eq!((out.state, out.stop_reason), (RunState::Idle, None));
+    }
+
+    #[test]
+    fn unmeasured_battery_never_browns_out() {
+        let mut s = Sim::running();
+        let out = s.step(false, None, Some(900));
+        assert_eq!((out.state, out.duty), (RunState::Running, 900));
+        assert_eq!(out.car_state.battery_mv, 0);
+    }
+
+    // (7) Bug 2 regressions.
+    #[test]
+    fn press_completing_with_brownout_does_not_restart() {
+        let mut s = Sim::running();
+        s.release(GOOD_MV, Some(1000));
+        // The press starts in the same cycle the battery drops: it is a STOP
+        // press (the car was running), and the reason stays Brownout.
+        let out = s.step(true, Some(3000), Some(1000));
+        assert_eq!(out.event, Some(InputEvent::Stop));
+        assert_eq!(out.state, RunState::Stopped);
+        assert_eq!(out.stop_reason, Some(StopReason::Brownout));
+        assert_eq!(out.duty, 0);
+        assert_eq!(out.watchdog, WatchdogStatus::Expired);
+        // The battery recovers once the motor is cut; the held press must
+        // still not turn into a START.
+        for _ in 0..10 {
+            let out = s.step(true, GOOD_MV, Some(1000));
+            assert_eq!(out.event, None);
+            assert_eq!((out.state, out.duty), (RunState::Stopped, 0));
+        }
+    }
+
+    #[test]
+    fn start_refused_while_battery_low() {
+        let mut s = Sim::new();
+        let out = s.press(Some(3000), Some(1000));
+        assert_eq!(out.event, None);
+        assert_eq!((out.state, out.duty), (RunState::Idle, 0));
+        assert_eq!(out.watchdog, WatchdogStatus::Expired);
+        // A second press with a good battery works.
+        let out = s.press(GOOD_MV, None);
+        assert_eq!(out.event, Some(InputEvent::Start));
+        assert_eq!(out.state, RunState::Running);
+    }
+
+    #[test]
+    fn start_refused_from_stopped_while_battery_low() {
+        let mut s = Sim::running();
+        s.step(false, Some(3000), Some(500)); // brownout stop
+        let out = s.press(Some(3000), None);
+        assert_eq!(out.event, None);
+        assert_eq!(out.state, RunState::Stopped);
+        assert_eq!(out.stop_reason, Some(StopReason::Brownout));
+    }
+
+    #[test]
+    fn start_allowed_with_unmeasured_or_threshold_battery() {
+        let mut s = Sim::new();
+        assert_eq!(s.press(None, None).state, RunState::Running);
+        let mut s = Sim::new();
+        let out = s.press(Some(BROWNOUT_MV), None);
+        assert_eq!(out.state, RunState::Running);
+        assert_eq!(out.event, Some(InputEvent::Start));
+    }
+
+    // (8) Agent STOP.
+    #[test]
+    fn agent_stop_flag_cuts_even_with_speed() {
+        let mut s = Sim::running();
+        let seq = s.last_car_seq;
+        let out = s.step_cmd(false, GOOD_MV, stop_cmd(seq));
+        assert_eq!(out.duty, 0);
+        assert_eq!(out.stop_reason, Some(StopReason::AgentStop));
+        assert_eq!(out.state, RunState::Stopped);
+    }
+
+    #[test]
+    fn duplicate_or_older_stop_in_session_still_stops_at_once() {
+        // Session floor is car seq 3 (START cycle); seq 5 is accepted first.
+        for stop_seq in [5, 4] {
+            let mut s = Sim::running();
+            assert_eq!(s.c.start_seq, 3);
+            let out = s.step_cmd(false, GOOD_MV, cmd(5, 600));
+            assert_eq!(out.speed, 600);
+            let out = s.step_cmd(false, GOOD_MV, stop_cmd(stop_seq));
+            assert_eq!(out.duty, 0, "stop seq {stop_seq}");
+            assert_eq!(out.state, RunState::Stopped);
+            assert_eq!(out.stop_reason, Some(StopReason::AgentStop));
+            assert_eq!(out.watchdog, WatchdogStatus::Expired);
+        }
+    }
+
+    #[test]
+    fn pre_start_stop_reply_does_not_stop_new_session() {
+        let mut s = Sim::new();
+        s.release(GOOD_MV, None);
+        s.step(true, GOOD_MV, None);
+        // START completes in this cycle while the agent's reply to the previous
+        // (IDLE) snapshot carries the STOP flag.
+        let pre_start = s.last_car_seq;
+        let out = s.step_cmd(true, GOOD_MV, stop_cmd(pre_start));
+        assert_eq!(out.event, Some(InputEvent::Start));
+        assert_eq!(out.state, RunState::Running);
+        // The same stale reply arriving late again is still ignored.
+        let out = s.step_cmd(false, GOOD_MV, stop_cmd(pre_start));
+        assert_eq!(out.state, RunState::Running);
+        assert_eq!(out.stop_reason, None);
+        assert_eq!(out.watchdog, WatchdogStatus::Holding { missed: 2 });
+    }
+
+    #[test]
+    fn first_reply_to_start_snapshot_is_fresh() {
+        let mut s = Sim::running();
+        let start = s.c.start_seq;
+        assert_eq!(s.last_car_seq, start);
+        let out = s.step_cmd(false, GOOD_MV, cmd(start, 450));
+        assert_eq!(out.speed, 450);
+        assert_eq!(out.watchdog, WatchdogStatus::Fresh);
+    }
+
+    // (9) Sequence handling.
+    #[test]
+    fn duplicate_and_older_seq_count_as_missed() {
+        let mut s = Sim::running();
+        s.step_cmd(false, GOOD_MV, cmd(10, 600));
+        let out = s.step_cmd(false, GOOD_MV, cmd(10, 900));
+        assert_eq!(out.watchdog, WatchdogStatus::Holding { missed: 1 });
+        assert_eq!(out.speed, 600);
+        let out = s.step_cmd(false, GOOD_MV, cmd(9, 900));
+        assert_eq!(out.watchdog, WatchdogStatus::Holding { missed: 2 });
+        assert_eq!(out.speed, 600);
+    }
+
+    #[test]
+    fn seq_wraparound_is_accepted() {
+        let mut s = Sim::new();
+        // START lands on car seq u32::MAX - 2 (press takes 4 steps).
+        s.c.seq = u32::MAX - 5;
+        assert_eq!(s.press(GOOD_MV, None).state, RunState::Running);
+        assert_eq!(s.c.start_seq, u32::MAX - 2);
+        for (i, seq) in [u32::MAX - 1, u32::MAX, 0, 1].into_iter().enumerate() {
+            let speed = 100 + i as u16;
+            let out = s.step_cmd(false, GOOD_MV, cmd(seq, speed));
+            assert_eq!(out.speed, speed, "seq {seq} must be accepted");
+            assert_eq!(out.watchdog, WatchdogStatus::Fresh);
+        }
+    }
+
+    #[test]
+    fn seq_half_range_boundary() {
+        let mut s = Sim::running();
+        let base = s.c.start_seq;
+        s.step_cmd(false, GOOD_MV, cmd(base, 300));
+        // Exactly half the range ahead is still "newer".
+        let ahead = base.wrapping_add(SEQ_HALF_RANGE);
+        let out = s.step_cmd(false, GOOD_MV, cmd(ahead, 400));
+        assert_eq!(out.speed, 400);
+        assert_eq!(out.watchdog, WatchdogStatus::Fresh);
+        // One more than half the range ahead of `ahead` is "older".
+        let far = ahead.wrapping_add(SEQ_HALF_RANGE + 1);
+        let out = s.step_cmd(false, GOOD_MV, cmd(far, 900));
+        assert_eq!(out.speed, 400);
+        assert_eq!(out.watchdog, WatchdogStatus::Holding { missed: 1 });
+    }
+
+    #[test]
+    fn late_reply_from_previous_session_is_rejected_after_restart() {
+        let mut s = Sim::running();
+        // Accept a command, remember a snapshot seq from before the STOP.
+        let out = s.step(false, GOOD_MV, Some(500));
+        assert_eq!(out.speed, 500);
+        let old_snapshot = out.car_state.seq;
+        s.press(GOOD_MV, None); // STOP
+        let out = s.press(GOOD_MV, None); // START
+        assert_eq!(out.state, RunState::Running);
+        // A late full-speed reply to the pre-STOP snapshot must not drive.
+        let out = s.step_cmd(false, GOOD_MV, cmd(old_snapshot, 1000));
+        // (The START cycle itself already counted as missed #1.)
+        assert_eq!(out.speed, 0);
+        assert_eq!(out.watchdog, WatchdogStatus::Holding { missed: 2 });
+        assert_eq!(out.state, RunState::Running);
+        // A reply to a post-START snapshot works.
+        let out = s.step(false, GOOD_MV, Some(700));
+        assert_eq!(out.speed, 700);
+        assert_eq!(out.watchdog, WatchdogStatus::Fresh);
+    }
+
+    // (10) car_state contents.
+    #[test]
+    fn car_state_seq_increments_and_wraps() {
+        let mut s = Sim::new();
+        s.c.seq = u32::MAX - 1;
+        let seqs: Vec<u32> = (0..4)
+            .map(|_| s.step(false, GOOD_MV, None).car_state.seq)
+            .collect();
+        assert_eq!(seqs, [u32::MAX - 1, u32::MAX, 0, 1]);
+    }
+
+    #[test]
+    fn car_state_fields_mirror_output() {
+        let mut s = Sim::new();
+        let out = s.step(false, None, None);
+        assert_eq!(out.car_state.version, PROTOCOL_VERSION);
+        assert_eq!(out.car_state.battery_mv, 0);
+        assert_eq!(out.car_state.sensor_count, 3);
+        assert_eq!(out.car_state.state, out.state);
+        let mut s = Sim::running();
+        let out = s.step(false, GOOD_MV, Some(640));
+        assert_eq!(out.car_state.battery_mv, 3900);
+        assert_eq!(out.car_state.speed, 640);
+        assert_eq!(out.car_state.state, RunState::Running);
+    }
+
+    // (11) Calibration only while IDLE.
+    #[test]
+    fn calibration_only_observed_while_idle() {
+        let mut s = Sim::new();
+        s.sensors = [0, 0, 0];
+        s.step(false, GOOD_MV, None);
+        s.sensors = [1000, 1000, 1000];
+        s.step(false, GOOD_MV, None);
+        let before = *s.c.calibration();
+        assert!(before.is_valid());
+
+        s.press(GOOD_MV, None);
+        assert_eq!(s.c.state(), RunState::Running);
+        s.sensors = [4000, 4000, 4000];
+        s.step(false, GOOD_MV, Some(100));
+        assert_eq!(*s.c.calibration(), before);
+    }
+
+    #[test]
+    fn line_position_follows_calibrated_sensors() {
+        let mut s = Sim::new();
+        s.sensors = [0, 0, 0];
+        s.step(false, GOOD_MV, None);
+        s.sensors = [1000, 1000, 1000];
+        s.step(false, GOOD_MV, None);
+
+        s.sensors = [1000, 0, 0];
+        let left = s.step(false, GOOD_MV, None).car_state.line_position;
+        assert!(left.is_some_and(|p| p < 0), "left line gives {left:?}");
+        s.sensors = [0, 1000, 0];
+        assert_eq!(
+            s.step(false, GOOD_MV, None).car_state.line_position,
+            Some(0)
+        );
+        s.sensors = [0, 0, 0];
+        assert_eq!(s.step(false, GOOD_MV, None).car_state.line_position, None);
+    }
+
+    // (12) Config.
+    #[test]
+    fn config_defaults_match_documented_constants() {
+        let cfg = ControllerConfig::new(1023, 3);
+        assert_eq!(cfg.duty_max, 1023);
+        assert_eq!(cfg.sensor_count, 3);
+        assert_eq!(cfg.hold_cycles, HOLD_CYCLES);
+        assert_eq!(cfg.ramp_cycles, RAMP_CYCLES);
+        assert_eq!(cfg.debounce_ms, DEBOUNCE_MS);
+        assert_eq!(cfg.brownout_mv, BROWNOUT_MV);
+    }
+
+    #[test]
+    fn custom_hold_and_ramp_are_honoured() {
+        let mut cfg = ControllerConfig::new(DUTY_MAX, 3);
+        cfg.hold_cycles = 2;
+        cfg.ramp_cycles = 2;
+        let mut s = Sim::with(cfg);
+        s.press(GOOD_MV, None);
+        s.step(false, GOOD_MV, Some(1000));
+        assert_eq!(s.step(false, GOOD_MV, None).duty, 1000);
+        assert_eq!(s.step(false, GOOD_MV, None).duty, 1000);
+        assert_eq!(s.step(false, GOOD_MV, None).duty, 500);
+        let out = s.step(false, GOOD_MV, None);
+        assert_eq!((out.duty, out.state), (0, RunState::Stopped));
+    }
+
+    #[test]
+    fn custom_brownout_threshold_is_honoured() {
+        let mut cfg = ControllerConfig::new(DUTY_MAX, 3);
+        cfg.brownout_mv = 3000;
+        let mut s = Sim::with(cfg);
+        s.press(Some(3100), None);
+        let out = s.step(false, Some(3100), Some(500));
+        assert_eq!(out.duty, 500);
+        let out = s.step(false, Some(2999), Some(500));
+        assert_eq!(out.stop_reason, Some(StopReason::Brownout));
+    }
+
+    #[test]
+    fn custom_debounce_is_honoured() {
+        let mut cfg = ControllerConfig::new(DUTY_MAX, 3);
+        cfg.debounce_ms = 100; // two control periods
+        let mut s = Sim::with(cfg);
+        for _ in 0..3 {
+            s.step(false, GOOD_MV, None); // settle released (t = 0, 50, 100)
+        }
+        assert_eq!(s.step(true, GOOD_MV, None).event, None); // low since t=150
+        assert_eq!(s.step(true, GOOD_MV, None).event, None); // 50 ms < 100
+        assert_eq!(s.step(true, GOOD_MV, None).event, Some(InputEvent::Start));
+    }
+}
