@@ -61,7 +61,7 @@ Battery sense is not fitted yet (`BATTERY_SENSE_FITTED = false`, the firmware us
 
 ## Line sensing
 
-While IDLE the controller records min/max per sensor (calibration). A sensor whose span is below `MIN_CALIBRATION_SPAN` (100 raw counts) reads as 0. Normalized values are 0..=1000; the line position is a weighted average from -1000 (left) to 1000 (right), and `None` when every sensor is below `LINE_DETECT_THRESHOLD` (300). The core expects the raw value to rise over the line; `IR_INVERT_RAW` in `firmware/src/hal_adapters.rs` flips it if the sensor module works the other way (unverified until the bench test).
+While IDLE the controller records min/max per sensor (calibration). Calibration only widens and is reset only by a reboot: sweep the bumper over line and background before the first START, and reboot if a reading spike skewed it (see issues.md). A sensor whose span is below `MIN_CALIBRATION_SPAN` (100 raw counts) reads as 0. Normalized values are 0..=1000; the line position is a weighted average from -1000 (left) to 1000 (right), and `None` when every sensor is below `LINE_DETECT_THRESHOLD` (300). The core expects the raw value to rise over the line; `IR_INVERT_RAW` in `firmware/src/hal_adapters.rs` flips it if the sensor module works the other way (unverified until the bench test).
 
 ## State machine and button
 

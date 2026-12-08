@@ -4,7 +4,7 @@ Guidance for AI assistants working on this repository.
 
 ## Project summary
 
-Circuit Race: autonomous miniature race cars driven by an AI agent. Onboard controller (ESP32/RP2040) acts as handler; remote Decision API acts as the brain. Target platform: Mini 4WD-scale chassis.
+Circuit Race: autonomous miniature race cars driven by an AI agent. Onboard controller (ESP32-S3 in v0, bare-metal esp-hal; RP2040 a possible alternative) acts as handler; remote Decision API acts as the brain. Target platform: Mini 4WD-scale chassis.
 
 ## Security rules (non-negotiable)
 

@@ -7,7 +7,7 @@
 
 **Resolution:** `HOLD_CYCLES = 6` (300 ms at 20 Hz), then a linear ramp over `RAMP_CYCLES = 10` (500 ms), then STOPPED (`AgentTimeout`). Physical STOP and brownout cut with no ramp (STOP is detected on the first LOW sample, 0-50 ms after the press: see "STOP button latency" below). After expiry a physical START is required.
 
-Docs disagree on failure behavior:
+Original problem (historical, kept for context). Docs disagreed on failure behavior:
 
 - SOFTWARE.md: hold last known-safe command for bounded cycles, then stop.
 - HARDWARE.md / README: hard motor cut if agent unreachable.
@@ -37,3 +37,12 @@ Resolution (option 2 of the original proposal): while RUNNING, the first LOW sam
 Trade-off: a single noisy LOW sample on GPIO13 now stops the car (fail-safe). The bench test must confirm that motor PWM noise does not cause false stops with only the internal pull-up; if it does, add an external pull-up (for example 4.7 kOhm) and a small capacitor to GND.
 
 Residual: a tap shorter than one control period (50 ms) that falls between two samples is still not seen. Sampling the button faster than the loop (option 1) would close that gap; not needed for v0.
+
+## IR calibration is never reset
+
+**Status:** open
+**Priority:** medium
+
+`Calibration` (`crates/core/src/line.rs`) records min/max only while IDLE and only widens. The car enters IDLE only at boot, so a reading spike (reflection, the car held off the track) skews min/max for the whole session until a reboot, and `line_position` may stay `None`.
+
+**Options:** reset on a long button press while not RUNNING; or recalibrate while STOPPED; or reject single-sample outliers. Pick one after the bench test of the IR array.
