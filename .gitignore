@@ -39,3 +39,5 @@ Thumbs.db
 
 # Logs
 *.log
+# Decision API session logs hold raw sensor readings: never commit them
+session*.jsonl

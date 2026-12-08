@@ -31,6 +31,8 @@ decision-api/src/         (axum server)
   policy.rs       Rule-based policy
   strategist.rs   Optional LLM strategist (OpenRouter), retunes policy params
   telemetry.rs    In-memory telemetry aggregates for the strategist
+  session_log.rs  Opt-in JSON Lines session log + offline replay summary
+  bin/session-replay.rs  Replay summary CLI for session logs
 tools/serial-bridge/  USB serial <-> Decision API relay for bench runs
 ```
 
@@ -229,6 +231,46 @@ Safety limits (`PolicyParams::clamped`, applied to every proposal): speeds 0..=9
 Failure behaviour: an HTTP error, a non-2xx status, a timeout (10 s, `REQUEST_TIMEOUT`), a body that is not JSON, an answer without a JSON object or with missing fields logs one warning and keeps the previous parameters. A window without RUNNING snapshots makes no request (debug log). Each update logs one info line with the old and new parameters.
 
 Cost note: `perplexity/sonar` is a web-search model billed per request; at one call every 5 s while the car runs that is up to 720 calls per hour. A non-search model set via `OPENROUTER_MODEL` may be cheaper.
+
+## Session log and replay
+
+Opt-in, off by default: set `DECISION_API_SESSION_LOG` to a file path and
+the Decision API appends one JSON Lines record per decision to it
+(`decision-api/src/session_log.rs`). Unset or blank creates no file and
+changes nothing. Each record (`log_version: 1`) carries the arrival time
+(`ts_unix_ms`, wall clock of the API host), the snapshot fields that matter
+for tuning (`car_id`, `seq`, `uptime_ms`, `state`, `stop_reason`,
+`watchdog`, `calibrated`, `line_position`, `sensors`, `sensor_count`,
+reported `speed`, `last_cmd_seq`, `battery_mv`, `lost_streak`), the command
+answered and the policy parameters in force. The car token and the
+`Authorization` header are never recorded. Treat the file as bench data:
+it contains raw sensor readings and timings, so do not commit it (the
+repository security rules ban raw sensor dumps in git) and delete or
+archive it deliberately.
+
+Fail-open: the log is a tuning aid, never part of the safety path. If the
+path cannot be opened at startup the server logs an error and runs without
+recording; a write error mid-run is warned about at most once per minute
+and never changes the `/v1/decide` answer. Every record is flushed (cheap
+at 20 Hz per car, and a crash loses at most the record being written), but
+there is no `fsync` per record, so an OS crash can lose the tail. The file
+is append-only and grows by roughly one short line per snapshot: rotate or
+rename it between sessions, there is no built-in rotation.
+
+Offline summary with the `session-replay` binary:
+
+```text
+DECISION_API_SESSION_LOG=session.jsonl cargo run -p decision-api
+cargo run -p decision-api --bin session-replay -- session.jsonl
+```
+
+Per car it prints duration, running and line-lost snapshots and episodes,
+the commanded-speed distribution and mean, STOP commands and stop reasons,
+and snapshot-gap statistics (min/mean/max, gaps over 100 ms = two control
+cycles). Malformed lines are counted and reported by line number, never
+fatal. Use it to tune the policy band and speeds, the lost-line STOP
+threshold and the watchdog timing on recorded runs instead of feel.
+
 
 ## Hardware self-tests
 
