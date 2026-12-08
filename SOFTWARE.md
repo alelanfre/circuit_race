@@ -52,7 +52,7 @@ Highest first:
 Sequence rules (`crates/core/src/control.rs`):
 
 - `Command.seq` MUST echo the `CarState.seq` it answers. `CarState.seq` increases by one every cycle (wrapping). An agent that uses its own counter is ignored and the car stops with `AgentTimeout` after about 800 ms.
-- START sets a session floor (`start_seq` = the car seq of the START cycle). Replies to snapshots from before START are dropped entirely, both speed and STOP flag, so a late reply cannot drive or stop the car right after a restart.
+- START sets a session floor (`start_seq` = the car seq of the START cycle). Replies to snapshots from before START are dropped entirely, both speed and STOP flag, so a late reply cannot drive or stop the car right after a restart. Replies whose seq is ahead of the last snapshot actually sent are dropped too (counted as missed), so a corrupted seq cannot starve later genuine replies.
 - A speed is used only if its `seq` is strictly newer than the last accepted one; a duplicate or older reply counts as a missed cycle for the watchdog.
 - A STOP flag from the current session is honored even if its `seq` is a duplicate or out of order.
 - "Newer" uses serial-number arithmetic: the distance `seq - last` modulo 2^32 must be in `1..=2^31-1` (`SEQ_HALF_RANGE = u32::MAX / 2`), so it keeps working when `seq` wraps around.

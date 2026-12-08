@@ -16,6 +16,7 @@
 //! - replies to snapshots produced before START (`seq < start_seq`, serial
 //!   arithmetic) are ignored entirely, so a late reply from a previous session
 //!   can neither drive nor re-stop the car;
+//! - replies to snapshots not sent yet (`seq >= self.seq`) are ignored too;
 //! - a STOP flag from the current session is honored even if its seq is a
 //!   duplicate or out of order (stopping is always the safe side);
 //! - a speed is used only if its seq is strictly newer than the last accepted
@@ -255,11 +256,14 @@ impl Controller {
         }
     }
 
-    /// `true` if `seq` answers a snapshot produced in the current RUNNING
-    /// session, i.e. at or after `start_seq` (serial arithmetic: distance
-    /// `seq - start_seq` mod 2^32 in `0..=SEQ_HALF_RANGE`).
+    /// `true` if `seq` answers a snapshot already sent in the current RUNNING
+    /// session: at or after `start_seq` and strictly before `self.seq` (the
+    /// snapshot being built this cycle, not sent yet). Serial arithmetic:
+    /// distance `seq - start_seq` mod 2^32 must be below `self.seq - start_seq`.
+    /// A seq "from the future" is rejected: accepting it would raise
+    /// `last_cmd_seq` past every real reply and starve the watchdog.
     fn in_session(&self, seq: u32) -> bool {
-        seq.wrapping_sub(self.start_seq) <= SEQ_HALF_RANGE
+        seq.wrapping_sub(self.start_seq) < self.seq.wrapping_sub(self.start_seq)
     }
 
     /// `true` if `seq` is newer than the last accepted command (right after
@@ -330,8 +334,8 @@ mod tests {
     #[test]
     fn stale_command_counts_as_missed() {
         let (mut c, t) = started();
-        c.step(&inputs(t, false, cmd(5, 600)));
-        let out = c.step(&inputs(t + 50, false, cmd(5, 900)));
+        c.step(&inputs(t, false, cmd(4, 600)));
+        let out = c.step(&inputs(t + 50, false, cmd(4, 900)));
         assert_eq!(out.speed, 600);
         assert_eq!(out.watchdog, WatchdogStatus::Holding { missed: 1 });
     }
@@ -721,6 +725,9 @@ mod tests {
         for stop_seq in [5, 4] {
             let mut s = Sim::running();
             assert_eq!(s.c.start_seq, 3);
+            // Echo replies to snapshots 3 and 4 so that snapshot 5 has been sent.
+            s.step(false, GOOD_MV, Some(600));
+            s.step(false, GOOD_MV, Some(600));
             let out = s.step_cmd(false, GOOD_MV, cmd(5, 600));
             assert_eq!(out.speed, 600);
             let out = s.step_cmd(false, GOOD_MV, stop_cmd(stop_seq));
@@ -763,6 +770,10 @@ mod tests {
     #[test]
     fn duplicate_and_older_seq_count_as_missed() {
         let mut s = Sim::running();
+        // Echo replies to snapshots 3..=9 so that snapshot 10 has been sent.
+        for _ in 3..=9 {
+            s.step(false, GOOD_MV, Some(600));
+        }
         s.step_cmd(false, GOOD_MV, cmd(10, 600));
         let out = s.step_cmd(false, GOOD_MV, cmd(10, 900));
         assert_eq!(out.watchdog, WatchdogStatus::Holding { missed: 1 });
@@ -779,7 +790,11 @@ mod tests {
         s.c.seq = u32::MAX - 5;
         assert_eq!(s.press(GOOD_MV, None).state, RunState::Running);
         assert_eq!(s.c.start_seq, u32::MAX - 2);
-        for (i, seq) in [u32::MAX - 1, u32::MAX, 0, 1].into_iter().enumerate() {
+        // Each reply echoes the snapshot sent in the previous cycle.
+        for (i, seq) in [u32::MAX - 2, u32::MAX - 1, u32::MAX, 0]
+            .into_iter()
+            .enumerate()
+        {
             let speed = 100 + i as u16;
             let out = s.step_cmd(false, GOOD_MV, cmd(seq, speed));
             assert_eq!(out.speed, speed, "seq {seq} must be accepted");
@@ -788,20 +803,19 @@ mod tests {
     }
 
     #[test]
-    fn seq_half_range_boundary() {
+    fn future_seq_is_rejected_and_does_not_starve_real_replies() {
         let mut s = Sim::running();
         let base = s.c.start_seq;
         s.step_cmd(false, GOOD_MV, cmd(base, 300));
-        // Exactly half the range ahead is still "newer".
-        let ahead = base.wrapping_add(SEQ_HALF_RANGE);
-        let out = s.step_cmd(false, GOOD_MV, cmd(ahead, 400));
+        // A reply to a snapshot the car has not sent yet is ignored (missed)...
+        let ahead = s.last_car_seq.wrapping_add(1000);
+        let out = s.step_cmd(false, GOOD_MV, cmd(ahead, 900));
+        assert_eq!(out.speed, 300);
+        assert_eq!(out.watchdog, WatchdogStatus::Holding { missed: 1 });
+        // ...and does not block the next genuine echo.
+        let out = s.step(false, GOOD_MV, Some(400));
         assert_eq!(out.speed, 400);
         assert_eq!(out.watchdog, WatchdogStatus::Fresh);
-        // One more than half the range ahead of `ahead` is "older".
-        let far = ahead.wrapping_add(SEQ_HALF_RANGE + 1);
-        let out = s.step_cmd(false, GOOD_MV, cmd(far, 900));
-        assert_eq!(out.speed, 400);
-        assert_eq!(out.watchdog, WatchdogStatus::Holding { missed: 1 });
     }
 
     #[test]
