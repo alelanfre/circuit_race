@@ -1,0 +1,190 @@
+//! HTTP-level tests using `tower::ServiceExt::oneshot` (no network socket).
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use circuit_race_core::protocol::{
+    decode_command, encode_state, CarState, Command, RunState, MAX_COMMAND_JSON_LEN, MAX_SENSORS,
+    MAX_STATE_JSON_LEN,
+};
+use decision_api::policy::{FAST_SPEED, SLOW_SPEED};
+use http_body_util::BodyExt;
+use tower::ServiceExt;
+
+/// Wire example from the protocol docs (line slightly left of center).
+const WIRE_EXAMPLE: &str = r#"{"version":1,"seq":42,"line_position":-250,"sensors":[0,120,900,40,0],"sensor_count":5,"speed":600,"battery_mv":3900,"state":"running"}"#;
+
+/// Send a request and return status plus collected body bytes.
+async fn send(req: Request<Body>) -> (StatusCode, Vec<u8>) {
+    let res = decision_api::app().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (status, bytes.to_vec())
+}
+
+/// POST a raw string to /v1/decide with a JSON content type.
+async fn post_json(body: impl Into<String>) -> (StatusCode, Vec<u8>) {
+    let req = Request::post("/v1/decide")
+        .header("content-type", "application/json")
+        .body(Body::from(body.into()))
+        .unwrap();
+    send(req).await
+}
+
+fn state_json(mutate: impl FnOnce(&mut CarState)) -> String {
+    let mut state = CarState::default();
+    mutate(&mut state);
+    serde_json::to_string(&state).unwrap()
+}
+
+#[tokio::test]
+async fn health_is_ok() {
+    let (status, body) = send(Request::get("/health").body(Body::empty()).unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"ok");
+}
+
+#[tokio::test]
+async fn decide_echoes_seq() {
+    let json = state_json(|s| {
+        s.seq = 9;
+        s.line_position = Some(0);
+    });
+    let (status, body) = post_json(json).await;
+    assert_eq!(status, StatusCode::OK);
+    let cmd: Command = serde_json::from_slice(&body).unwrap();
+    assert_eq!(cmd.seq, 9);
+    assert_eq!(cmd.speed, FAST_SPEED);
+}
+
+#[tokio::test]
+async fn decide_accepts_wire_example() {
+    let (status, body) = post_json(WIRE_EXAMPLE).await;
+    assert_eq!(status, StatusCode::OK);
+    let cmd: Command = serde_json::from_slice(&body).unwrap();
+    assert_eq!(cmd.seq, 42);
+    assert_eq!(cmd.speed, FAST_SPEED);
+    assert_eq!(cmd.flags, 0);
+}
+
+#[tokio::test]
+async fn decide_line_lost_stops() {
+    let (status, body) = post_json(state_json(|s| s.line_position = None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let cmd: Command = serde_json::from_slice(&body).unwrap();
+    assert_eq!(cmd.speed, 0);
+}
+
+#[tokio::test]
+async fn decide_off_center_is_slow() {
+    let (status, body) = post_json(state_json(|s| s.line_position = Some(900))).await;
+    assert_eq!(status, StatusCode::OK);
+    let cmd: Command = serde_json::from_slice(&body).unwrap();
+    assert_eq!(cmd.speed, SLOW_SPEED);
+}
+
+#[tokio::test]
+async fn response_has_exactly_the_command_keys() {
+    let (_, body) = post_json(WIRE_EXAMPLE).await;
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let mut keys: Vec<&str> = value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["flags", "seq", "speed"]);
+}
+
+#[tokio::test]
+async fn wrong_protocol_version_is_rejected() {
+    let (status, body) = post_json(state_json(|s| s.version = 2)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body, b"unsupported protocol version");
+}
+
+#[tokio::test]
+async fn malformed_json_is_client_error() {
+    let (status, _) = post_json("{not json").await;
+    assert!(status.is_client_error(), "got {status}");
+}
+
+#[tokio::test]
+async fn missing_content_type_is_415() {
+    let req = Request::post("/v1/decide")
+        .body(Body::from(WIRE_EXAMPLE))
+        .unwrap();
+    let (status, _) = send(req).await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+}
+
+#[tokio::test]
+async fn oversized_body_is_413() {
+    // Valid JSON padded with trailing whitespace, well over the 1024-byte limit.
+    let padded = format!("{WIRE_EXAMPLE}{}", " ".repeat(2048));
+    let (status, _) = post_json(padded).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn get_on_decide_is_405() {
+    let (status, _) = send(Request::get("/v1/decide").body(Body::empty()).unwrap()).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn unknown_path_is_404() {
+    let (status, _) = send(Request::get("/nope").body(Body::empty()).unwrap()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// End-to-end seam check with the device codec: a worst-case state encoded by
+/// the firmware's `encode_state` (serde-json-core) is accepted by the API, and
+/// the reply decodes with the firmware's `decode_command` and fits the
+/// firmware's receive buffer.
+#[tokio::test]
+async fn device_codec_round_trip_worst_case() {
+    let state = CarState {
+        seq: u32::MAX,
+        line_position: Some(i16::MIN),
+        sensors: [u16::MAX; MAX_SENSORS],
+        sensor_count: u8::MAX,
+        speed: u16::MAX,
+        battery_mv: u16::MAX,
+        state: RunState::Stopped,
+        ..CarState::default()
+    };
+    let mut buf = [0u8; MAX_STATE_JSON_LEN];
+    let len = encode_state(&state, &mut buf).expect("worst-case state fits device buffer");
+    let req = Request::post("/v1/decide")
+        .header("content-type", "application/json")
+        .body(Body::from(buf[..len].to_vec()))
+        .unwrap();
+    let (status, body) = send(req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.len() <= MAX_COMMAND_JSON_LEN,
+        "reply {} bytes exceeds device buffer",
+        body.len()
+    );
+    let cmd = decode_command(&body).expect("device can decode the reply");
+    assert_eq!(cmd.seq, u32::MAX);
+    assert_eq!(cmd.speed, SLOW_SPEED);
+    assert!(!cmd.is_stop());
+}
+
+/// Lost line (`null` position) encoded by the device codec yields speed 0.
+#[tokio::test]
+async fn device_codec_lost_line_stops() {
+    let state = CarState {
+        seq: 7,
+        line_position: None,
+        ..CarState::default()
+    };
+    let mut buf = [0u8; MAX_STATE_JSON_LEN];
+    let len = encode_state(&state, &mut buf).unwrap();
+    let (status, body) = post_json(String::from_utf8(buf[..len].to_vec()).unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    let cmd = decode_command(&body).unwrap();
+    assert_eq!((cmd.seq, cmd.speed), (7, 0));
+}
