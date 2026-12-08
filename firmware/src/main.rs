@@ -10,7 +10,9 @@ mod agent_client;
 mod hal_adapters;
 mod pins;
 
-use agent_client::{AgentClient, LocalStubAgent};
+use agent_client::AgentClient;
+#[cfg(not(feature = "serial-agent"))]
+use agent_client::LocalStubAgent;
 use circuit_race_core::control::{ControlInputs, Controller, ControllerConfig, CONTROL_PERIOD_MS};
 use circuit_race_core::line::MAX_SENSORS;
 use circuit_race_core::traits::{BatteryMonitor, Clock, InputPin, LineSensor, MotorOutput};
@@ -63,7 +65,13 @@ fn main() -> ! {
     let mut ir = IrArray::new(board.adc1, board.ir_left, board.ir_center, board.ir_right);
     let mut battery = NoBattery;
     let clock = SystemClock;
+    #[cfg(not(feature = "serial-agent"))]
     let mut agent = LocalStubAgent::default();
+    #[cfg(feature = "serial-agent")]
+    let mut agent = match agent_client::SerialAgent::new(board.uart0, board.uart0_rx) {
+        Ok(a) => a,
+        Err(e) => halt("serial agent", DebugDisplay(e)),
+    };
 
     let mut cfg = ControllerConfig::new(motor.max_duty(), ir.sensor_count());
     cfg.car_id = hal_adapters::car_id_from_mac();
@@ -119,7 +127,7 @@ fn main() -> ! {
             // black line. `cal` tells whether every sensor has seen a span of
             // at least MIN_CALIBRATION_SPAN; until then `line` stays None.
             println!(
-                "t={}ms state={:?} speed={} duty={} line={:?} raw={:?} cal={} wd={:?} stop={:?} overruns={}",
+                "t={}ms state={:?} speed={} duty={} line={:?} raw={:?} cal={} wd={:?} stop={:?} overruns={} agent_rx={}/{}",
                 now_ms,
                 out.state,
                 out.speed,
@@ -129,7 +137,9 @@ fn main() -> ! {
                 controller.calibration().is_valid(),
                 out.watchdog,
                 out.stop_reason,
-                overruns
+                overruns,
+                agent.rx_counts().0,
+                agent.rx_counts().1
             );
         }
         cycle = cycle.wrapping_add(1);
@@ -179,7 +189,7 @@ fn custom_halt() -> ! {
 /// Print the pin assignment once at boot (helps when wiring the car).
 fn log_pin_map() {
     println!(
-        "pins: motor pwm=GPIO{} dir=GPIO{} button=GPIO{} ir={:?} battery=GPIO{} (fitted={}) oled sda=GPIO{} scl=GPIO{} rgb=GPIO{}",
+        "pins: motor pwm=GPIO{} dir=GPIO{} button=GPIO{} ir={:?} battery=GPIO{} (fitted={}) oled sda=GPIO{} scl=GPIO{} rgb=GPIO{} agent={}",
         pins::MOTOR_PWM_GPIO,
         pins::MOTOR_DIR_GPIO,
         pins::BUTTON_GPIO,
@@ -188,7 +198,12 @@ fn log_pin_map() {
         pins::BATTERY_SENSE_FITTED,
         pins::OLED_SDA_GPIO,
         pins::OLED_SCL_GPIO,
-        pins::STATUS_LED_GPIO
+        pins::STATUS_LED_GPIO,
+        if cfg!(feature = "serial-agent") {
+            "serial (UART0 rx GPIO44)"
+        } else {
+            "local stub"
+        }
     );
 }
 
@@ -197,5 +212,16 @@ fn halt(what: &str, err: impl core::fmt::Display) -> ! {
     println!("init failed: {}: {}", what, err);
     loop {
         core::hint::spin_loop();
+    }
+}
+
+/// Show a `Debug`-only error through `halt`'s `Display` bound.
+#[cfg(feature = "serial-agent")]
+struct DebugDisplay<T: core::fmt::Debug>(T);
+
+#[cfg(feature = "serial-agent")]
+impl<T: core::fmt::Debug> core::fmt::Display for DebugDisplay<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{:?}", self.0)
     }
 }

@@ -16,6 +16,8 @@
 use esp_hal::peripherals::{
     Peripherals, ADC1, GPIO11, GPIO12, GPIO13, GPIO4, GPIO5, GPIO6, LEDC, TIMG0,
 };
+#[cfg(feature = "serial-agent")]
+use esp_hal::peripherals::{GPIO44, UART0};
 
 /// GPIO number of the DRV8833 AIN1 input: LEDC PWM sets motor speed.
 /// Plain digital pin (ADC2 range, digital use only), no boot function.
@@ -55,6 +57,12 @@ pub const OLED_SCL_GPIO: u8 = 9;
 /// Onboard WS2812 RGB status LED (reserved, unused in v0).
 pub const STATUS_LED_GPIO: u8 = 48;
 
+/// UART0 RX (U0RXD, wired to the CP210x TX). Only used by the
+/// `serial-agent` feature to receive `C {json}` command lines from the PC
+/// bridge; UART0 TX (GPIO43) keeps carrying the logs.
+#[allow(dead_code)] // documents the pin; the type GPIO44 is what is used
+pub const UART0_RX_GPIO: u8 = 44;
+
 /// Peripherals owned by the application, already assigned to their role.
 pub struct BoardPins {
     /// LEDC peripheral (motor PWM).
@@ -76,6 +84,12 @@ pub struct BoardPins {
     pub ir_center: GPIO5<'static>,
     /// Right IR sensor, GPIO6 / ADC1_CH5.
     pub ir_right: GPIO6<'static>,
+    /// UART0, for the serial agent's RX side.
+    #[cfg(feature = "serial-agent")]
+    pub uart0: UART0<'static>,
+    /// UART0 RX pin, GPIO44.
+    #[cfg(feature = "serial-agent")]
+    pub uart0_rx: GPIO44<'static>,
 }
 
 impl BoardPins {
@@ -92,6 +106,10 @@ impl BoardPins {
             ir_left: p.GPIO4,
             ir_center: p.GPIO5,
             ir_right: p.GPIO6,
+            #[cfg(feature = "serial-agent")]
+            uart0: p.UART0,
+            #[cfg(feature = "serial-agent")]
+            uart0_rx: p.GPIO44,
         }
     }
 }
