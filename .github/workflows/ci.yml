@@ -26,8 +26,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned (not `stable`): clippy runs with -D warnings, so a new Rust
+      # release with new lints would turn CI red without any code change.
+      # Bump on purpose, together with any lint fixes.
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           components: rustfmt, clippy
           # Bare-metal target used only for the no_std guard below.
           targets: thumbv7em-none-eabihf
@@ -79,13 +83,15 @@ jobs:
         working-directory: firmware
         run: cargo fmt -- --check
 
+      # --all-targets / --examples: also the bench self-tests in
+      # firmware/examples/, which include src/ modules via #[path].
       - name: Clippy
         working-directory: firmware
-        run: cargo clippy --release --locked -- -D warnings
+        run: cargo clippy --release --all-targets --locked -- -D warnings
 
       - name: Build
         working-directory: firmware
-        run: cargo build --release --locked
+        run: cargo build --release --examples --locked && cargo build --release --locked
 
       - uses: actions/upload-artifact@v4
         with:

@@ -62,16 +62,17 @@ Battery sense is not fitted yet (`BATTERY_SENSE_FITTED = false`, the firmware us
 
 ## Line sensing
 
-While IDLE the controller records min/max per sensor (calibration). Calibration only widens and is reset only by a reboot: sweep the bumper over line and background before the first START, and reboot if a reading spike skewed it (see issues.md). A sensor whose span is below `MIN_CALIBRATION_SPAN` (100 raw counts) reads as 0. Normalized values are 0..=1000; the line position is a weighted average from -1000 (left) to 1000 (right), and `None` when every sensor is below `LINE_DETECT_THRESHOLD` (300). The core expects the raw value to rise over the line; `IR_INVERT_RAW` in `firmware/src/hal_adapters.rs` flips it if the sensor module works the other way (unverified until the bench test).
+While IDLE the controller records min/max per sensor (calibration). Calibration only widens and is reset only by a reboot: sweep the bumper over line and background before the first START, and reboot if a reading spike skewed it (see issues.md). A sensor whose span is below `MIN_CALIBRATION_SPAN` (1000 raw counts, ~25 % of full scale) reads as 0; the value sits well above what a floating, disconnected ADC pin produces on its own (~700 counts measured on the bench), so a loose sensor wire cannot pass the START gate. Until every sensor is calibrated the car reports no sensor data and `line_position: null`. Normalized values are 0..=1000; the line position is a weighted average from -1000 (left) to 1000 (right), and `None` when every sensor is below `LINE_DETECT_THRESHOLD` (300). The core expects the raw value to rise over the line; `IR_INVERT_RAW` in `firmware/src/hal_adapters.rs` flips it if the sensor module works the other way (unverified until the bench test).
 
 ## State machine and button
 
-IDLE -> RUNNING -> STOPPED. START works from IDLE or STOPPED; STOP from IDLE or RUNNING. One button: a press while running is STOP, otherwise START.
+IDLE -> RUNNING -> STOPPED, and STOPPED -> IDLE on a calibration reset. START works from IDLE or STOPPED; STOP from IDLE or RUNNING. One button: a press while running is STOP; otherwise a short press is START (on release) and a long press (`LONG_PRESS_MS = 2000`) is a calibration reset.
 
 Button timing (real behavior): the firmware samples the button once per control cycle (20 Hz, every 50 ms).
 
-- STOP (while RUNNING): fast path, no debounce. The first LOW sample after a debounced release stops the car in that same cycle, so STOP takes effect 0-50 ms after the press. A button still held from the START press does not count; it must be released first. A press that lands in the brownout cycle is still a STOP (it never turns into a START). Trade-off: one noisy LOW sample stops the car (fail-safe); check for false stops on the bench.
-- START (IDLE or STOPPED): debounced (`DEBOUNCE_MS = 30`). A level is accepted only when it is unchanged after 30 ms, which can be confirmed only at the next sample, so START needs LOW on two consecutive samples: hold the button about 100 ms.
+- STOP (while RUNNING): fast path, no debounce. The first LOW sample after a debounced release stops the car in that same cycle, so STOP takes effect 0-50 ms after the press. A press that lands in the brownout cycle is still a STOP (it never turns into a START). The release of a STOP press, however long it was held, does nothing. Trade-off: one noisy LOW sample stops the car (fail-safe); check for false stops on the bench.
+- START (IDLE or STOPPED): short press, fired on the debounced release (`DEBOUNCE_MS = 30`). A level is accepted only when it is unchanged after 30 ms, which can be confirmed only at the next sample, so the press needs LOW on two consecutive samples (about 100 ms) and START comes 50-100 ms after the release.
+- Calibration reset (IDLE or STOPPED): hold the button 2 s. The car forgets the IR min/max, goes to IDLE (stop reason cleared) and learns the calibration again; the release then does nothing. Sweep the sensors before the next START.
 
 History: [issues.md](issues.md) ("STOP button latency").
 
@@ -92,11 +93,11 @@ Physical STOP and brownout cut the motor with no ramp, in the cycle where they a
 The software watchdog above only works while the main loop runs. Two firmware mechanisms cover a hung or crashed loop (`firmware/src/main.rs`):
 
 - Hardware watchdog: the TIMG0 main watchdog (MWDT) is armed right before the control loop with `HW_WATCHDOG_TIMEOUT_MS = 200` (4 control periods) and fed once per finished cycle. If the loop stalls for more than 200 ms, stage 0 resets the whole chip.
-- Panic: `esp-backtrace` prints the panic message and backtrace on UART0, then `custom_halt` calls `esp_hal::system::software_reset()`.
+- Panic: `esp-backtrace` prints the panic message and backtrace on UART0, then `custom_halt` (`hal_adapters::motor_off_and_reset`) takes GPIO11/GPIO12 back as plain outputs driven low (motor off), waits `PANIC_FLUSH_MS` (50 ms) so the end of the panic text leaves the UART FIFO, and calls `esp_hal::system::software_reset()`. Without the wait the bench showed the message cut off.
 
 After either reset, GPIO11/GPIO12 return to inputs and the DRV8833 internal pull-downs keep the motor off; the firmware boots again in IDLE with duty 0 and needs a physical START. Init failures before the watchdog is armed park in `halt()` with the motor never enabled (no reset loop).
 
-Bench checks still pending: a deliberate stall over 200 ms must reset the chip; a long panic backtrace may be cut short if printing takes more than 200 ms (the motor is safe either way).
+Both resets were verified on the bench with the self-tests below (`hw_watchdog`: reset 335 ms after the last feed, boot time included; `hw_panic`: software reset after a deliberate panic).
 
 ## Protocol
 
@@ -120,7 +121,19 @@ Command (agent to device):
 
 The Decision API binds to `DECISION_API_ADDR` (default `127.0.0.1:8080`, loopback only). For the car to reach it over WiFi, set `DECISION_API_ADDR=0.0.0.0:8080`. The API has no authentication: expose it only on a trusted LAN.
 
-The Milestone 4 WiFi client is not implemented yet. `LocalStubAgent` echoes the state `seq` and returns speed 300/1000, so Milestones 1 and 2 run without WiFi. With it the car drives at 300 whenever RUNNING, even with no line detected: bench use only.
+The Milestone 4 WiFi client is not implemented yet. `LocalStubAgent` echoes the state `seq` and returns speed 300/1000 while the line is seen, so Milestones 1 and 2 run without WiFi. Like the Decision API policy it answers speed 0 while the line is lost and adds the STOP flag after 3 consecutive RUNNING snapshots without it (`STUB_LOST_LINE_STOP_AFTER`).
+
+## Hardware self-tests
+
+`firmware/examples/` holds self-checking test firmwares for the ESP32-S3. Each one prints `TEST <name> START`, one `PASS`/`FAIL`/`INFO`/`SKIP` line per check and `TEST <name> DONE` on UART0. Run them with `firmware/hwtest.ps1` (PowerShell, board on COM4, nothing else using the port): `.\hwtest.ps1 -All` builds, flashes, resets via RTS, captures and judges every test, then flashes the main firmware back; `.\hwtest.ps1 -Name hw_pwm` runs one. Logs go to `firmware/target/hwtests/`. A test passes only with `DONE`, at least one `PASS` and no `FAIL`.
+
+| Example | Checks | Wiring |
+|---|---|---|
+| `hw_watchdog` | TIMG0 MWDT armed like `main.rs` resets the chip when not fed (reset reason and 170..500 ms delay incl. boot) | none |
+| `hw_panic` | a panic goes through `custom_halt` and reboots by software reset | none |
+| `hw_pwm` | LEDC PWM through `LedcMotor` read back on the GPIO11 pad at 0/25/50/75/99.9 % (+/- 5 pp), GPIO12 low, watchdog armed | none; wheels off the ground if a motor is wired |
+| `hw_inputs` | GPIO13 pull-up level; 10 s window recording debounced presses (PASS only if pressed and released, otherwise SKIP) | button on GPIO13, a person pressing it |
+| `hw_adc_timing` | ADC1 range on GPIO4/5/6, read time, 100 cycles of the real loop work (status line included) without overruns, duty 0 | none |
 
 ## Open questions
 

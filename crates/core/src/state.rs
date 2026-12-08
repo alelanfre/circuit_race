@@ -40,6 +40,8 @@ pub enum StateEvent {
     Start,
     /// Orderly stop with a reason.
     Stop(StopReason),
+    /// Back to IDLE from STOPPED (calibration reset); ignored while RUNNING.
+    Reset,
 }
 
 /// The run state machine.
@@ -79,8 +81,14 @@ impl StateMachine {
                 self.state = RunState::Stopped;
                 self.stop_reason = Some(reason);
             }
-            // Start while running, or stop while stopped: no change (keep first reason).
-            (RunState::Running, StateEvent::Start) | (RunState::Stopped, StateEvent::Stop(_)) => {}
+            (RunState::Idle | RunState::Stopped, StateEvent::Reset) => {
+                self.state = RunState::Idle;
+                self.stop_reason = None;
+            }
+            // Start while running, stop while stopped, reset while running:
+            // no change (keep the first stop reason).
+            (RunState::Running, StateEvent::Start | StateEvent::Reset)
+            | (RunState::Stopped, StateEvent::Stop(_)) => {}
         }
         self.state
     }
@@ -89,6 +97,17 @@ impl StateMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_goes_back_to_idle_except_while_running() {
+        let mut sm = StateMachine::new();
+        sm.handle(StateEvent::Start);
+        assert_eq!(sm.handle(StateEvent::Reset), RunState::Running);
+        sm.handle(StateEvent::Stop(StopReason::Button));
+        assert_eq!(sm.handle(StateEvent::Reset), RunState::Idle);
+        assert_eq!(sm.stop_reason(), None);
+        assert_eq!(sm.handle(StateEvent::Reset), RunState::Idle);
+    }
 
     #[test]
     fn boots_idle() {
