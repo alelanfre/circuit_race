@@ -43,6 +43,12 @@ const LOG_VERSION: u32 = 1;
 /// cycles at 20 Hz, so one missed cycle is already visible.
 pub const GAP_WARN_MS: u64 = 100;
 
+/// Longest line [`summarize`] will parse, in bytes. A record the writer
+/// produces is well under 1 KiB; a longer line is counted malformed and
+/// skipped to its newline instead of being buffered whole, so a corrupt
+/// or hostile log cannot make the replay allocate without bound.
+const MAX_LINE_BYTES: usize = 64 * 1024;
+
 /// Minimum time between two session-log write warnings (others are dropped),
 /// so a full disk cannot flood the server log at 20 Hz.
 const WARN_INTERVAL: Duration = Duration::from_secs(60);
@@ -314,12 +320,14 @@ impl GapStats {
     }
 
     fn add(&mut self, gap_ms: u64) {
-        self.count += 1;
+        // Saturating: timestamps come from the file, so a crafted log can
+        // present gaps near u64::MAX; the summary must not overflow.
+        self.count = self.count.saturating_add(1);
         self.min_ms = Some(self.min_ms.map_or(gap_ms, |min| min.min(gap_ms)));
         self.max_ms = self.max_ms.max(gap_ms);
-        self.total_ms += gap_ms;
+        self.total_ms = self.total_ms.saturating_add(gap_ms);
         if gap_ms > GAP_WARN_MS {
-            self.over_threshold += 1;
+            self.over_threshold = self.over_threshold.saturating_add(1);
         }
     }
 }
@@ -401,71 +409,121 @@ fn stop_reason_name(reason: StopReason) -> &'static str {
 
 /// Read a JSON Lines session log and summarize it per car. Malformed
 /// non-blank lines are counted and skipped, never abort the summary; only
-/// an I/O error reading `reader` fails.
-pub fn summarize(reader: impl BufRead) -> io::Result<SessionSummary> {
+/// an I/O error reading `reader` fails. Lines are read as bytes (a
+/// non-UTF-8 line is malformed, not fatal), each capped at
+/// [`MAX_LINE_BYTES`], and a record whose `log_version` is not
+/// [`LOG_VERSION`] is malformed: its fields cannot be trusted to mean
+/// what this reader thinks they mean.
+pub fn summarize(mut reader: impl BufRead) -> io::Result<SessionSummary> {
     let mut summary = SessionSummary::default();
     let mut prev: BTreeMap<u32, Prev> = BTreeMap::new();
-    for (index, line) in reader.lines().enumerate() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let record: SessionRecord = match serde_json::from_str(&line) {
-            Ok(record) => record,
-            Err(_) => {
-                summary.malformed_lines += 1;
-                summary.malformed_line_numbers.push(index + 1);
-                continue;
+    let mut line: Vec<u8> = Vec::new();
+    let mut too_long = false;
+    let mut line_number = 0usize;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            // EOF: a final line without a trailing newline still counts.
+            if too_long || !line.is_empty() {
+                line_number += 1;
+                summarize_line(&line, too_long, line_number, &mut summary, &mut prev);
             }
+            break;
+        }
+        let (segment, consumed, complete) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(pos) => (&chunk[..pos], pos + 1, true),
+            None => (chunk, chunk.len(), false),
         };
-        summary.records += 1;
-        let car = summary.cars.entry(record.car_id).or_default();
-        let prev = prev.entry(record.car_id).or_default();
-        car.records += 1;
-        if car.first_ts_unix_ms.is_none() {
-            car.first_ts_unix_ms = Some(record.ts_unix_ms);
-        }
-        car.last_ts_unix_ms = Some(record.ts_unix_ms);
-        if let Some(last) = prev.last_ts_unix_ms {
-            if record.ts_unix_ms >= last {
-                car.gaps.add(record.ts_unix_ms - last);
+        if !too_long {
+            if line.len() + segment.len() > MAX_LINE_BYTES {
+                too_long = true;
+                line.clear();
+                line.shrink_to_fit();
             } else {
-                car.out_of_order += 1;
+                line.extend_from_slice(segment);
             }
         }
-        prev.last_ts_unix_ms = Some(record.ts_unix_ms);
-
-        let line_lost = record.state == RunState::Running && record.line_position.is_none();
-        if record.state == RunState::Running {
-            car.running_snapshots += 1;
-            if line_lost {
-                car.line_lost_snapshots += 1;
-                if !prev.in_line_lost {
-                    car.line_lost_episodes += 1;
-                }
-            }
+        reader.consume(consumed);
+        if complete {
+            line_number += 1;
+            summarize_line(&line, too_long, line_number, &mut summary, &mut prev);
+            line.clear();
+            too_long = false;
         }
-        prev.in_line_lost = line_lost;
-
-        if record.command.flags & flags::STOP != 0 {
-            car.stop_commands += 1;
-        }
-        if let Some(reason) = record.stop_reason {
-            if prev.stop_reason != Some(reason) {
-                *car
-                    .stop_episodes
-                    .entry(stop_reason_name(reason).to_owned())
-                    .or_insert(0) += 1;
-            }
-        }
-        prev.stop_reason = record.stop_reason;
-
-        *car.commanded_speed_counts
-            .entry(record.command.speed)
-            .or_insert(0) += 1;
-        car.commanded_speed_sum += u64::from(record.command.speed);
     }
     Ok(summary)
+}
+
+/// Fold one raw log line into the summary (see [`summarize`]).
+fn summarize_line(
+    line: &[u8],
+    too_long: bool,
+    line_number: usize,
+    summary: &mut SessionSummary,
+    prev: &mut BTreeMap<u32, Prev>,
+) {
+    if !too_long && line.iter().all(|b| b.is_ascii_whitespace()) {
+        return; // blank line: not a record, not malformed
+    }
+    let record: SessionRecord = match serde_json::from_slice::<SessionRecord>(line) {
+        Ok(record) if !too_long && record.log_version == LOG_VERSION => record,
+        _ => {
+            summary.malformed_lines = summary.malformed_lines.saturating_add(1);
+            summary.malformed_line_numbers.push(line_number);
+            return;
+        }
+    };
+    summary.records = summary.records.saturating_add(1);
+    let car = summary.cars.entry(record.car_id).or_default();
+    let prev = prev.entry(record.car_id).or_default();
+    car.records = car.records.saturating_add(1);
+    if car.first_ts_unix_ms.is_none() {
+        car.first_ts_unix_ms = Some(record.ts_unix_ms);
+    }
+    car.last_ts_unix_ms = Some(record.ts_unix_ms);
+    if let Some(last) = prev.last_ts_unix_ms {
+        if record.ts_unix_ms >= last {
+            car.gaps.add(record.ts_unix_ms - last);
+        } else {
+            car.out_of_order = car.out_of_order.saturating_add(1);
+        }
+    }
+    prev.last_ts_unix_ms = Some(record.ts_unix_ms);
+
+    let line_lost = record.state == RunState::Running && record.line_position.is_none();
+    if record.state == RunState::Running {
+        car.running_snapshots = car.running_snapshots.saturating_add(1);
+        if line_lost {
+            car.line_lost_snapshots = car.line_lost_snapshots.saturating_add(1);
+            if !prev.in_line_lost {
+                car.line_lost_episodes = car.line_lost_episodes.saturating_add(1);
+            }
+        }
+    }
+    prev.in_line_lost = line_lost;
+
+    if record.command.flags & flags::STOP != 0 {
+        car.stop_commands = car.stop_commands.saturating_add(1);
+    }
+    if let Some(reason) = record.stop_reason {
+        if prev.stop_reason != Some(reason) {
+            let episodes = car
+                .stop_episodes
+                .entry(stop_reason_name(reason).to_owned())
+                .or_insert(0);
+            *episodes = episodes.saturating_add(1);
+        }
+    }
+    prev.stop_reason = record.stop_reason;
+
+    let count = car
+        .commanded_speed_counts
+        .entry(record.command.speed)
+        .or_insert(0);
+    *count = count.saturating_add(1);
+    car.commanded_speed_sum = car
+        .commanded_speed_sum
+        .saturating_add(u64::from(record.command.speed));
 }
 
 /// Render a [`SessionSummary`] as plain text for the `session-replay`
@@ -664,14 +722,8 @@ mod tests {
                 speed,
                 flags: if stop { flags::STOP } else { 0 },
             };
-            serde_json::to_string(&SessionRecord::new(
-                ts,
-                &s,
-                &c,
-                &PolicyParams::default(),
-                0,
-            ))
-            .unwrap()
+            serde_json::to_string(&SessionRecord::new(ts, &s, &c, &PolicyParams::default(), 0))
+                .unwrap()
         };
         let text = [
             mk(1_000, Some(0), 800, false),
@@ -697,5 +749,66 @@ mod tests {
         let rendered = format_summary(&summary);
         assert!(rendered.contains("car 7:"), "{rendered}");
         assert!(rendered.contains("800x2"), "{rendered}");
+    }
+
+    fn record_line(ts: u64) -> String {
+        serde_json::to_string(&SessionRecord::new(
+            ts,
+            &state(),
+            &cmd(),
+            &PolicyParams::default(),
+            0,
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn summarize_skips_non_utf8_and_unknown_version_lines() {
+        // Regression: one non-UTF-8 line used to abort the whole summary
+        // (BufRead::lines errors), and log_version was never checked.
+        let mut bytes = record_line(1_000).into_bytes();
+        bytes.push(b'\n');
+        bytes.extend_from_slice(b"\xff\xfe not utf-8\n");
+        let unknown = record_line(1_050).replace(
+            &format!("\"log_version\":{LOG_VERSION}"),
+            "\"log_version\":999",
+        );
+        assert!(unknown.contains("999"), "{unknown}");
+        bytes.extend_from_slice(unknown.as_bytes());
+        bytes.push(b'\n');
+        bytes.extend_from_slice(record_line(1_100).as_bytes());
+        bytes.push(b'\n');
+        let summary = summarize(Cursor::new(bytes)).unwrap();
+        assert_eq!(summary.records, 2);
+        assert_eq!(summary.malformed_lines, 2);
+        assert_eq!(summary.malformed_line_numbers, vec![2, 3]);
+        assert_eq!(summary.cars[&7].records, 2);
+    }
+
+    #[test]
+    fn summarize_caps_overlong_lines_and_continues() {
+        let mut bytes = record_line(1_000).into_bytes();
+        bytes.push(b'\n');
+        bytes.extend_from_slice(&vec![b'x'; MAX_LINE_BYTES + 1]);
+        bytes.push(b'\n');
+        bytes.extend_from_slice(record_line(1_050).as_bytes());
+        // No trailing newline on the last record: still counted.
+        let summary = summarize(Cursor::new(bytes)).unwrap();
+        assert_eq!(summary.records, 2);
+        assert_eq!(summary.malformed_lines, 1);
+        assert_eq!(summary.malformed_line_numbers, vec![2]);
+    }
+
+    #[test]
+    fn gap_total_saturates_instead_of_overflowing() {
+        let mut gaps = GapStats::default();
+        gaps.add(u64::MAX);
+        gaps.add(u64::MAX);
+        assert_eq!(gaps.total_ms, u64::MAX);
+        assert_eq!(gaps.count, 2);
+        // Same through summarize: crafted timestamps near u64::MAX.
+        let text = [record_line(0), record_line(u64::MAX), record_line(u64::MAX)].join("\n");
+        let summary = summarize(Cursor::new(text)).unwrap();
+        assert_eq!(summary.cars[&7].gaps.total_ms, u64::MAX);
     }
 }

@@ -58,8 +58,11 @@ async fn post_lost_running(app: &axum::Router, first_seq: u32, n: u16) -> Comman
 
 fn state_json(mutate: impl FnOnce(&mut CarState)) -> String {
     // Calibrated by default: the policy answers 0 to uncalibrated cars.
+    // Coherent lost-line state: 3 sensors, none over the detect threshold.
+    // A mutation that reports the line seen must also raise a sensor.
     let mut state = CarState {
         calibrated: true,
+        sensor_count: 3,
         ..CarState::default()
     };
     mutate(&mut state);
@@ -78,6 +81,7 @@ async fn decide_echoes_seq() {
     let json = state_json(|s| {
         s.seq = 9;
         s.line_position = Some(0);
+        s.sensors[1] = 900;
     });
     let (status, body) = post_json(json).await;
     assert_eq!(status, StatusCode::OK);
@@ -114,6 +118,7 @@ async fn line_seen_resets_lost_streak() {
     let seen = state_json(|s| {
         s.seq = 50;
         s.line_position = Some(0);
+        s.sensors[1] = 900;
         s.state = RunState::Running;
     });
     assert_eq!(post_json_to(app.clone(), seen).await.0, StatusCode::OK);
@@ -270,6 +275,17 @@ async fn out_of_range_fields_are_422() {
             s.line_position = None;
             s.sensors[2] = 500;
         }),
+        // Sensor coherence: calibrated with no sensors at all.
+        state_json(|s| s.sensor_count = 0),
+        // Non-zero sensor past sensor_count.
+        state_json(|s| s.sensors[3] = 1),
+        // Line seen but no sensor reaches the detect threshold (300).
+        state_json(|s| {
+            s.line_position = Some(0);
+            s.sensors[1] = 299;
+        }),
+        // Sensor over threshold but line reported lost.
+        state_json(|s| s.sensors[1] = 900),
     ];
     for json in bad {
         let (status, _) = post_json(json.clone()).await;
@@ -282,11 +298,19 @@ async fn decide_off_center_interpolates_toward_slow() {
     // Continuous policy: at 900 (650/750 of the way from the band edge to
     // the scale edge) the speed is 453, between fast and slow; exactly at
     // the edge it is slow_speed, as before.
-    let (status, body) = post_json(state_json(|s| s.line_position = Some(900))).await;
+    let (status, body) = post_json(state_json(|s| {
+        s.line_position = Some(900);
+        s.sensors[2] = 900;
+    }))
+    .await;
     assert_eq!(status, StatusCode::OK);
     let cmd: Command = serde_json::from_slice(&body).unwrap();
     assert_eq!(cmd.speed, 453);
-    let (status, body) = post_json(state_json(|s| s.line_position = Some(1000))).await;
+    let (status, body) = post_json(state_json(|s| {
+        s.line_position = Some(1000);
+        s.sensors[2] = 900;
+    }))
+    .await;
     assert_eq!(status, StatusCode::OK);
     let cmd: Command = serde_json::from_slice(&body).unwrap();
     assert_eq!(cmd.speed, SLOW_SPEED);
@@ -303,6 +327,7 @@ async fn decide_penalizes_fast_outward_motion_not_return() {
                 s.uptime_ms = seq * 50;
                 s.state = RunState::Running;
                 s.line_position = Some(position);
+                s.sensors[1] = 900;
             });
             let (status, body) = post_json_to(app, json).await;
             assert_eq!(status, StatusCode::OK);
@@ -454,6 +479,7 @@ async fn device_codec_lost_line_stops() {
             seq,
             line_position: None,
             calibrated: true,
+            sensor_count: 3,
             state: RunState::Running,
             ..CarState::default()
         };
@@ -467,6 +493,53 @@ async fn device_codec_lost_line_stops() {
     let cmd = cmd.unwrap();
     assert_eq!((cmd.seq, cmd.speed), (7, 0));
     assert!(cmd.is_stop());
+}
+
+#[tokio::test]
+async fn coherent_sensor_boundary_states_are_accepted() {
+    // States the firmware really produces at the edges of the coherence
+    // rules must not be rejected: exactly at the detect threshold with
+    // the line seen, just below it with the line lost, and an
+    // uncalibrated sensorless car (refused START on board, answered 0).
+    let seen_at_threshold = state_json(|s| {
+        s.line_position = Some(0);
+        s.sensors[1] = 300;
+    });
+    assert_eq!(post_json(seen_at_threshold).await.0, StatusCode::OK);
+    let lost_below_threshold = state_json(|s| s.sensors[1] = 299);
+    assert_eq!(post_json(lost_below_threshold).await.0, StatusCode::OK);
+    let sensorless = state_json(|s| {
+        s.calibrated = false;
+        s.sensor_count = 0;
+    });
+    let (status, body) = post_json(sensorless).await;
+    assert_eq!(status, StatusCode::OK);
+    let cmd: Command = serde_json::from_slice(&body).unwrap();
+    assert_eq!((cmd.speed, cmd.flags), (0, 0));
+}
+
+#[tokio::test]
+async fn wild_shared_params_are_clamped_in_the_handler() {
+    // Even if something writes out-of-limits params into the shared cell,
+    // the handler clamps its copy: the car never gets more than 900.
+    let (app, params, _telemetry) = decision_api::app_with_handles();
+    *params.write().unwrap() = decision_api::policy::PolicyParams {
+        fast_speed: 5000,
+        slow_speed: 4000,
+        center_band: 10,
+        lost_line_stop_after: 0,
+        derivative_gain: 5000,
+    };
+    let json = state_json(|s| {
+        s.line_position = Some(0);
+        s.sensors[1] = 900;
+        s.state = RunState::Running;
+    });
+    let (status, body) = post_json_to(app, json).await;
+    assert_eq!(status, StatusCode::OK);
+    let cmd: Command = serde_json::from_slice(&body).unwrap();
+    assert!(cmd.speed <= 900, "speed {}", cmd.speed);
+    assert_eq!(cmd.speed, 900);
 }
 
 // ---------------------------------------------------------------------------

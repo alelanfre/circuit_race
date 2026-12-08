@@ -25,8 +25,11 @@
 //! - `413`: request body larger than [`MAX_BODY_BYTES`].
 //! - `415`: missing or non-JSON `content-type`.
 //! - `422`: valid JSON that does not match the `CarState` shape, or a field
-//!   out of range (`sensor_count` > `MAX_SENSORS`, `line_position` outside
-//!   -1000..=1000, `speed` > 1000).
+//!   out of range or incoherent with the others (`sensor_count` >
+//!   `MAX_SENSORS`, `line_position` outside -1000..=1000, `speed` > 1000,
+//!   a calibrated/line-seen state without sensors, non-zero sensors past
+//!   `sensor_count`, or a line position that disagrees with the sensor
+//!   readings around the core's line-detect threshold).
 //!
 //! Version rule: the car and the API must speak the same protocol version.
 //! A request whose `version` is not exactly [`PROTOCOL_VERSION`] is rejected
@@ -65,7 +68,7 @@ use axum::{
     routing::post,
     Json, Router,
 };
-use circuit_race_core::line::{NORMALIZED_MAX, POSITION_MAX, POSITION_MIN};
+use circuit_race_core::line::{LINE_DETECT_THRESHOLD, NORMALIZED_MAX, POSITION_MAX, POSITION_MIN};
 use circuit_race_core::motor::SPEED_MAX;
 use circuit_race_core::protocol::{
     CarState, Command, RunState, MAX_SENSORS, MAX_STATE_JSON_LEN, PROTOCOL_VERSION,
@@ -87,7 +90,7 @@ pub type SharedParams = Arc<RwLock<PolicyParams>>;
 pub type SharedTelemetry = Arc<Mutex<Telemetry>>;
 
 /// Maximum accepted request body, in bytes. The car never sends more than
-/// `MAX_STATE_JSON_LEN` (256) bytes; 1024 is 4x headroom for formatting
+/// `MAX_STATE_JSON_LEN` (384) bytes; 1024 leaves headroom for formatting
 /// differences while still rejecting abusive payloads.
 const MAX_BODY_BYTES: usize = 1024;
 
@@ -176,10 +179,12 @@ const REBOOT_MIN_SILENCE: Duration = Duration::from_millis(200);
 type Streaks = HashMap<u32, LostStreak>;
 
 /// Bound on tracked clients: a LAN with a few cars never gets near it. Past
-/// it a new client evicts an entry with no streak in progress or one not
-/// updated for [`REBOOT_GAP`] (a client that went away), idle ones first.
-/// Entries of cars still racing are never evicted: if nothing is evictable
-/// the new client is served fail-safe (STOP as soon as the line is lost).
+/// it a new client evicts only an entry not updated for [`REBOOT_GAP`] (a
+/// client that went away), the stalest first. An entry updated recently is
+/// never evicted, streak or not: an active car between line losses has
+/// `count == 0` and evicting it would silently reset its tracking. If
+/// nothing is evictable the new client is served fail-safe (STOP as soon
+/// as the line is lost).
 const MAX_TRACKED_CLIENTS: usize = 64;
 
 /// State shared by the request handlers of one router.
@@ -301,19 +306,58 @@ fn constant_time_eq(presented: &[u8], expected: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-/// `true` if every field is inside the range the car can produce and the v2
-/// fields agree with each other (a stop reason only while stopped, no line
-/// and no sensor data while uncalibrated).
+/// `true` if every field is inside the range the car can produce and the
+/// fields agree with each other the way the core produces them:
+///
+/// - a stop reason only while stopped;
+/// - while uncalibrated, no line and no sensor data (the core zeroes both;
+///   `sensor_count` may still report the fitted array, or 0 for a car
+///   configured without sensors, which the core now refuses to START);
+/// - calibrated or line-seen requires at least one sensor;
+/// - entries at index `>= sensor_count` are 0 (protocol);
+/// - the line is seen exactly when some active sensor reaches
+///   [`LINE_DETECT_THRESHOLD`]: the core's `line_position` returns `Some`
+///   iff that holds, so a calibrated snapshot claiming one without the
+///   other cannot come from the firmware.
 fn in_range(state: &CarState) -> bool {
-    usize::from(state.sensor_count) <= MAX_SENSORS
-        && state
+    let count = usize::from(state.sensor_count);
+    if count > MAX_SENSORS
+        || state
             .line_position
-            .is_none_or(|p| (POSITION_MIN..=POSITION_MAX).contains(&p))
-        && state.speed <= SPEED_MAX
-        && state.sensors.iter().all(|&v| v <= NORMALIZED_MAX)
-        && (state.stop_reason.is_none() || state.state == RunState::Stopped)
-        && (state.calibrated
-            || (state.line_position.is_none() && state.sensors == [0; MAX_SENSORS]))
+            .is_some_and(|p| !(POSITION_MIN..=POSITION_MAX).contains(&p))
+        || state.speed > SPEED_MAX
+        || state.sensors.iter().any(|&v| v > NORMALIZED_MAX)
+        || (state.stop_reason.is_some() && state.state != RunState::Stopped)
+        || state.sensors[count..].iter().any(|&v| v != 0)
+    {
+        return false;
+    }
+    if !state.calibrated {
+        return state.line_position.is_none() && state.sensors == [0; MAX_SENSORS];
+    }
+    if count == 0 {
+        return false;
+    }
+    let max_active = state.sensors[..count].iter().copied().max().unwrap_or(0);
+    (max_active >= LINE_DETECT_THRESHOLD) == state.line_position.is_some()
+}
+
+/// Evict the stalest entry not updated for at least [`REBOOT_GAP`], if any.
+/// Recently updated entries are never evicted (see [`MAX_TRACKED_CLIENTS`]).
+/// Returns `true` if an entry was removed.
+fn evict_stale(streaks: &mut Streaks, now: Instant) -> bool {
+    let evictable = streaks
+        .iter()
+        .filter(|(_, s)| now.saturating_duration_since(s.updated) >= REBOOT_GAP)
+        .min_by_key(|(_, s)| s.updated)
+        .map(|(k, _)| *k);
+    match evictable {
+        Some(key) => {
+            streaks.remove(&key);
+            true
+        }
+        None => false,
+    }
 }
 
 /// Apply one snapshot, received at `now`, to `lost` and return the streak
@@ -324,10 +368,18 @@ fn in_range(state: &CarState) -> bool {
 /// and the derivative history unchanged and repeat the previous rate, so a
 /// retry is answered with the same command. A newer RUNNING snapshot
 /// without the line adds one to the streak, any other newer snapshot resets
-/// it. Exception: an older non-RUNNING snapshot more than [`REBOOT_GAP`]
-/// after the last accepted one, or with a seq that has clearly restarted
-/// (see [`REBOOT_SEQ_WINDOW`]), is a rebooted car and resets the streak, the
-/// seq baseline and the derivative history.
+/// it. Exception: a rebooted car resets the streak, the seq baseline and
+/// the derivative history even when first seen already RUNNING again (its
+/// seq restarted far below the last accepted one, so without this the
+/// streak would stay frozen until the new seq caught up). A non-RUNNING
+/// snapshot counts as a reboot after [`REBOOT_GAP`] of silence, with a seq
+/// that has clearly restarted (see [`REBOOT_SEQ_WINDOW`]), or with the
+/// uptime back by [`REBOOT_GAP`]. A RUNNING snapshot needs combined
+/// evidence, so a late retry is not mistaken for one: at least
+/// [`REBOOT_MIN_SILENCE`] since the last accepted snapshot (a car still
+/// sending updates every 50 ms, so a retry arrives with a recent baseline)
+/// and either the uptime back by [`REBOOT_GAP`] or a clearly restarted
+/// seq.
 ///
 /// The outward rate compares the seen position with the previous accepted
 /// RUNNING one over the car-uptime gap between them (the car's own clock,
@@ -351,13 +403,21 @@ fn update_streak(lost: &mut LostStreak, state: &CarState, now: Instant) -> Snaps
     let uptime_went_back = lost.last_uptime_ms.is_some_and(|last| {
         u64::from(last) >= u64::from(state.uptime_ms) + REBOOT_GAP.as_millis() as u64
     });
-    let rebooted = state.state != RunState::Running
-        && (uptime_went_back || restarted_seq || silence >= REBOOT_GAP);
+    let rebooted = if state.state == RunState::Running {
+        silence >= REBOOT_MIN_SILENCE && (uptime_went_back || restarted_seq)
+    } else {
+        uptime_went_back || restarted_seq || silence >= REBOOT_GAP
+    };
     if !newer && !rebooted {
         return SnapshotUpdate {
             lost_streak: lost.count,
             outward_rate_per_sec: lost.last_outward_rate,
         };
+    }
+    if rebooted {
+        // The streak of the previous boot must not carry over, even when
+        // the rebooted car is first seen RUNNING without the line.
+        lost.count = 0;
     }
     lost.count = if state.state == RunState::Running && state.line_position.is_none() {
         lost.count.saturating_add(1)
@@ -417,7 +477,10 @@ async fn decide(
         return Err((StatusCode::UNPROCESSABLE_ENTITY, "field out of range"));
     }
     // Copy the parameters out; the guard is dropped at the end of the line.
-    let params = *app.params.read().unwrap_or_else(|e| e.into_inner());
+    // Clamped on the way out as well as on the way in (the strategist), so
+    // no writer of the shared params can put an out-of-limits speed in
+    // force, even by mistake.
+    let params = (*app.params.read().unwrap_or_else(|e| e.into_inner())).clamped();
     let update = {
         let client = state.car_id;
         // A poisoned lock only means another request panicked; the counters
@@ -425,16 +488,7 @@ async fn decide(
         let mut streaks = app.streaks.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         if streaks.len() >= MAX_TRACKED_CLIENTS && !streaks.contains_key(&client) {
-            let evictable = streaks
-                .iter()
-                .filter(|(_, s)| {
-                    s.count == 0 || now.saturating_duration_since(s.updated) >= REBOOT_GAP
-                })
-                .min_by_key(|(_, s)| (s.count > 0, s.updated))
-                .map(|(k, _)| *k);
-            if let Some(key) = evictable {
-                streaks.remove(&key);
-            }
+            evict_stale(&mut streaks, now);
         }
         if streaks.len() < MAX_TRACKED_CLIENTS || streaks.contains_key(&client) {
             let lost = streaks
@@ -456,12 +510,8 @@ async fn decide(
         }
     };
     let streak = update.lost_streak;
-    let cmd = policy::decide_with_outward_rate(
-        &state,
-        streak,
-        &params,
-        update.outward_rate_per_sec,
-    );
+    let cmd =
+        policy::decide_with_outward_rate(&state, streak, &params, update.outward_rate_per_sec);
     app.telemetry
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -608,14 +658,20 @@ mod tests {
         let t = Instant::now();
         let mut lost = LostStreak::new(t);
         // First seen position: no history, no penalty.
-        assert_eq!(update_streak(&mut lost, &seen(0, 250), t).outward_rate_per_sec, 0);
+        assert_eq!(
+            update_streak(&mut lost, &seen(0, 250), t).outward_rate_per_sec,
+            0
+        );
         // 250 -> 500 in one cycle: fast outward motion.
         assert_eq!(
             update_streak(&mut lost, &seen(1, 500), t).outward_rate_per_sec,
             5000
         );
         // Returning toward the center: never penalized.
-        assert_eq!(update_streak(&mut lost, &seen(2, 250), t).outward_rate_per_sec, 0);
+        assert_eq!(
+            update_streak(&mut lost, &seen(2, 250), t).outward_rate_per_sec,
+            0
+        );
         // A retry repeats the previous rate instead of recomputing it.
         let outward = update_streak(&mut lost, &seen(3, 500), t);
         assert_eq!(outward.outward_rate_per_sec, 5000);
@@ -634,11 +690,17 @@ mod tests {
             ..running(1)
         };
         update_streak(&mut lost, &lost_snap, t);
-        assert_eq!(update_streak(&mut lost, &seen(2, 900), t).outward_rate_per_sec, 0);
+        assert_eq!(
+            update_streak(&mut lost, &seen(2, 900), t).outward_rate_per_sec,
+            0
+        );
         // Same after a non-RUNNING snapshot.
         update_streak(&mut lost, &seen(3, 0), t);
         update_streak(&mut lost, &idle(4), t);
-        assert_eq!(update_streak(&mut lost, &seen(5, 900), t).outward_rate_per_sec, 0);
+        assert_eq!(
+            update_streak(&mut lost, &seen(5, 900), t).outward_rate_per_sec,
+            0
+        );
     }
 
     #[test]
@@ -659,6 +721,170 @@ mod tests {
         update_streak(&mut lost, &rebooted, later);
         let mut first = seen(1, 900);
         first.uptime_ms = 60;
-        assert_eq!(update_streak(&mut lost, &first, later).outward_rate_per_sec, 0);
+        assert_eq!(
+            update_streak(&mut lost, &first, later).outward_rate_per_sec,
+            0
+        );
+    }
+
+    #[test]
+    fn reboot_first_seen_running_resets_streak_and_baseline() {
+        // Regression: seq 5000 -> 20 already RUNNING (the API missed the
+        // whole reboot + calibration). Without reboot detection in RUNNING
+        // the streak froze at its old value for ~250 s of snapshots and a
+        // lost line might never reach the STOP threshold.
+        let t = Instant::now();
+        let mut lost = LostStreak::new(t);
+        let before = CarState {
+            uptime_ms: 250_000,
+            ..running(5000)
+        };
+        assert_eq!(update_streak(&mut lost, &before, t).lost_streak, 1);
+        let before = CarState {
+            uptime_ms: 250_050,
+            ..running(5001)
+        };
+        assert_eq!(update_streak(&mut lost, &before, t).lost_streak, 2);
+        // 300 ms of silence, then RUNNING again with restarted seq/uptime,
+        // line still lost: streak restarts from this snapshot.
+        let after = CarState {
+            uptime_ms: 1_000,
+            ..running(20)
+        };
+        let later = t + Duration::from_millis(300);
+        assert_eq!(update_streak(&mut lost, &after, later).lost_streak, 1);
+        assert_eq!(lost.last_seq, Some(20));
+        let next = CarState {
+            uptime_ms: 1_050,
+            ..running(21)
+        };
+        assert_eq!(update_streak(&mut lost, &next, later).lost_streak, 2);
+    }
+
+    #[test]
+    fn reboot_running_with_seq_past_window_detected_by_uptime() {
+        // Seq already past REBOOT_SEQ_WINDOW (long calibration sweep the
+        // API never saw): only the uptime going back tells.
+        let t = Instant::now();
+        let mut lost = LostStreak::new(t);
+        let before = CarState {
+            uptime_ms: 250_000,
+            ..running(5000)
+        };
+        update_streak(&mut lost, &before, t);
+        let after = CarState {
+            uptime_ms: 8_000,
+            ..running(160)
+        };
+        let later = t + Duration::from_secs(10);
+        assert_eq!(update_streak(&mut lost, &after, later).lost_streak, 1);
+        assert_eq!(lost.last_seq, Some(160));
+    }
+
+    #[test]
+    fn late_running_retry_is_not_a_reboot() {
+        // An older RUNNING snapshot arriving while the car is still
+        // sending (recent baseline, uptime only slightly back) is a retry:
+        // streak and baseline unchanged.
+        let t = Instant::now();
+        let mut lost = LostStreak::new(t);
+        let current = CarState {
+            uptime_ms: 250_000,
+            ..running(5000)
+        };
+        assert_eq!(update_streak(&mut lost, &current, t).lost_streak, 1);
+        let retry = CarState {
+            uptime_ms: 249_500,
+            ..running(4990)
+        };
+        let soon = t + Duration::from_millis(50);
+        assert_eq!(update_streak(&mut lost, &retry, soon).lost_streak, 1);
+        assert_eq!(lost.last_seq, Some(5000));
+        // Even with the uptime far back, no silence means no reboot: the
+        // car just sent a newer snapshot, so this is a delayed packet.
+        let old_retry = CarState {
+            uptime_ms: 1_000,
+            ..running(20)
+        };
+        assert_eq!(update_streak(&mut lost, &old_retry, soon).lost_streak, 1);
+        assert_eq!(lost.last_seq, Some(5000));
+    }
+
+    #[test]
+    fn eviction_only_takes_stale_entries_oldest_first() {
+        // Regression: an active car with count == 0 (line seen recently)
+        // used to be evicted before a stale entry carrying a streak.
+        let t = Instant::now();
+        let mut streaks = Streaks::new();
+        let now = t + REBOOT_GAP * 3;
+        let mut active = LostStreak::new(now);
+        active.count = 0;
+        streaks.insert(1, active);
+        let mut stale_streak = LostStreak::new(t + REBOOT_GAP * 2);
+        stale_streak.count = 2;
+        streaks.insert(2, stale_streak);
+        let mut stalest = LostStreak::new(t);
+        stalest.count = 1;
+        streaks.insert(3, stalest);
+        assert!(evict_stale(&mut streaks, now));
+        assert!(streaks.contains_key(&1), "active entry kept");
+        assert!(streaks.contains_key(&2));
+        assert!(!streaks.contains_key(&3), "stalest evicted first");
+        assert!(evict_stale(&mut streaks, now));
+        assert!(!streaks.contains_key(&2));
+        // Nothing stale left: the active entry is never evicted, so a new
+        // client is served untracked fail-safe instead.
+        assert!(!evict_stale(&mut streaks, now));
+        assert!(streaks.contains_key(&1));
+    }
+
+    #[test]
+    fn in_range_sensor_coherence() {
+        let coherent = |mutate: &dyn Fn(&mut CarState)| {
+            let mut state = CarState {
+                calibrated: true,
+                sensor_count: 3,
+                sensors: [0, 900, 0, 0, 0],
+                line_position: Some(0),
+                state: RunState::Running,
+                ..CarState::default()
+            };
+            mutate(&mut state);
+            in_range(&state)
+        };
+        assert!(coherent(&|_| {}));
+        // Calibrated with no sensors, and line seen with no sensors.
+        assert!(!coherent(&|s| {
+            s.sensor_count = 0;
+            s.sensors = [0; MAX_SENSORS];
+            s.line_position = None;
+        }));
+        // Non-zero past sensor_count.
+        assert!(!coherent(&|s| s.sensors[3] = 1));
+        // Line seen but no sensor reaches the detect threshold.
+        assert!(!coherent(
+            &|s| s.sensors = [0, LINE_DETECT_THRESHOLD - 1, 0, 0, 0]
+        ));
+        // Sensor over threshold but line reported lost.
+        assert!(!coherent(&|s| s.line_position = None));
+        // Boundary and lost-line states the firmware really produces.
+        assert!(coherent(
+            &|s| s.sensors = [0, LINE_DETECT_THRESHOLD, 0, 0, 0]
+        ));
+        assert!(coherent(&|s| {
+            s.sensors = [0, LINE_DETECT_THRESHOLD - 1, 0, 0, 0];
+            s.line_position = None;
+        }));
+        // Uncalibrated (incl. a sensorless car): no data, accepted.
+        assert!(coherent(&|s| {
+            s.calibrated = false;
+            s.sensor_count = 0;
+            s.sensors = [0; MAX_SENSORS];
+            s.line_position = None;
+        }));
+        assert!(!coherent(&|s| {
+            s.calibrated = false;
+            s.line_position = None;
+        }));
     }
 }

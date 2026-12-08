@@ -67,9 +67,12 @@ impl Calibration {
         }
     }
 
-    /// `true` when every sensor has seen at least [`MIN_CALIBRATION_SPAN`].
+    /// `true` when there is at least one sensor and every sensor has seen
+    /// at least [`MIN_CALIBRATION_SPAN`]. Zero sensors is never valid: with
+    /// no array the car would drive blind, so it must not pass the START
+    /// calibration gate (the vacuous truth of `all` on an empty range).
     pub fn is_valid(&self) -> bool {
-        (0..self.count).all(|i| self.span(i) >= MIN_CALIBRATION_SPAN)
+        self.count > 0 && (0..self.count).all(|i| self.span(i) >= MIN_CALIBRATION_SPAN)
     }
 
     /// Normalize raw readings into `out` (`0..=NORMALIZED_MAX`). Uncalibrated
@@ -215,13 +218,14 @@ mod tests {
     }
 
     #[test]
-    fn sensor_count_clamped_and_zero_sensors_vacuously_valid() {
-        // Zero sensors: nothing to calibrate, so is_valid is vacuously true
-        // and normalize writes nothing.
+    fn sensor_count_clamped_and_zero_sensors_never_valid() {
+        // Zero sensors: no array to see the line with, so is_valid must be
+        // false (it used to be vacuously true, letting a sensorless car
+        // pass the START gate and drive blind). Normalize writes nothing.
         assert_eq!(Calibration::new(9).sensor_count(), MAX_SENSORS);
         let z = Calibration::new(0);
         assert_eq!(z.sensor_count(), 0);
-        assert!(z.is_valid());
+        assert!(!z.is_valid());
         let mut out = [7u16; 3];
         assert_eq!(z.normalize(&[100, 200], &mut out), 0);
         assert_eq!(out, [7, 7, 7]);

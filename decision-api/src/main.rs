@@ -13,9 +13,10 @@
 //! Optional car token: when `DECISION_API_TOKEN` is set and not blank,
 //! `POST /v1/decide` requires `Authorization: Bearer <token>` (see
 //! [`decision_api::AppConfig`]). A token shorter than
-//! [`decision_api::MIN_TOKEN_BYTES`] bytes refuses to start instead of
-//! silently running with a guessable secret. The token is never logged;
-//! only "enabled" or "disabled" is.
+//! [`decision_api::MIN_TOKEN_BYTES`] bytes, or not valid UTF-8, refuses to
+//! start instead of silently running with a guessable secret or with the
+//! check disabled. The token is never logged; only "enabled" or
+//! "disabled" is.
 //!
 //! Optional session log: when `DECISION_API_SESSION_LOG` names a path,
 //! every decision is appended to it as one JSON Lines record for offline
@@ -56,9 +57,20 @@ const TOKEN_ENV: &str = "DECISION_API_TOKEN";
 /// The car token from the raw env value: `None` if unset or blank (spaces
 /// around a real token are trimmed). A set but too short token is an error
 /// (the server refuses to start): running with a guessable secret would be
-/// worse than not running, because it looks protected. The error never
-/// contains the token itself.
-fn token_from_env(raw: Option<String>) -> Result<Option<String>, String> {
+/// worse than not running, because it looks protected. A set but
+/// non-UTF-8 token is an error too: `env::var` would report it as unset
+/// and silently disable the check the operator meant to enable. The error
+/// never contains the token itself.
+fn token_from_env(raw: Option<std::ffi::OsString>) -> Result<Option<String>, String> {
+    let raw = raw
+        .map(|t| {
+            t.into_string().map_err(|_| {
+                format!(
+                    "{TOKEN_ENV} is set but not valid UTF-8;                      use a UTF-8 token or unset it"
+                )
+            })
+        })
+        .transpose()?;
     let token = raw.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
     if token
         .as_ref()
@@ -118,7 +130,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr = bind_addr(std::env::var(ADDR_ENV).ok().as_deref())?;
     // Validate the token before binding: a too-short token must refuse to
     // start, not start and then fail.
-    let token = token_from_env(std::env::var(TOKEN_ENV).ok())?;
+    let token = token_from_env(std::env::var_os(TOKEN_ENV))?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
     tracing::info!(%bound, "decision-api listening");
@@ -203,7 +215,7 @@ mod tests {
     #[test]
     fn blank_token_disables_the_check() {
         assert_eq!(token_from_env(None), Ok(None));
-        assert_eq!(token_from_env(Some(String::new())), Ok(None));
+        assert_eq!(token_from_env(Some(std::ffi::OsString::new())), Ok(None));
         assert_eq!(token_from_env(Some("  \t ".into())), Ok(None));
         assert_eq!(
             token_from_env(Some(" a-long-enough-token ".into())),
@@ -215,10 +227,29 @@ mod tests {
     fn short_token_is_rejected_without_leaking_it() {
         let err = token_from_env(Some("abc123".into())).unwrap_err();
         assert!(err.contains(TOKEN_ENV), "{err}");
-        assert!(!err.contains("abc123"), "error must not echo the token: {err}");
+        assert!(
+            !err.contains("abc123"),
+            "error must not echo the token: {err}"
+        );
         // Exactly at the minimum is accepted.
         let at_min = "x".repeat(decision_api::MIN_TOKEN_BYTES);
-        assert_eq!(token_from_env(Some(at_min.clone())), Ok(Some(at_min)));
+        assert_eq!(
+            token_from_env(Some(at_min.clone().into())),
+            Ok(Some(at_min))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_token_is_rejected_not_silently_disabled() {
+        use std::os::unix::ffi::OsStringExt;
+        // A long-enough but non-UTF-8 value: env::var would call this
+        // "unset" and disable auth; it must be a startup error instead,
+        // and the error must not echo the bytes.
+        let raw = std::ffi::OsString::from_vec(vec![0xff; 32]);
+        let err = token_from_env(Some(raw)).unwrap_err();
+        assert!(err.contains(TOKEN_ENV), "{err}");
+        assert!(err.contains("UTF-8"), "{err}");
     }
 
     #[test]

@@ -224,9 +224,9 @@ pub fn decide_with_outward_rate(
             // Penalty in u64 so an absurd rate cannot overflow; the floor
             // keeps a seen line at slow_speed or above, however fast it is
             // leaving, and base_speed already caps at fast_speed.
-            let penalty =
-                (u64::from(params.derivative_gain) * u64::from(outward_rate_per_sec) / 1000)
-                    .min(u64::from(u16::MAX)) as u16;
+            let penalty = (u64::from(params.derivative_gain) * u64::from(outward_rate_per_sec)
+                / 1000)
+                .min(u64::from(u16::MAX)) as u16;
             let floor = params.slow_speed.min(params.fast_speed);
             (base.saturating_sub(penalty).max(floor), 0)
         }
@@ -307,7 +307,10 @@ mod tests {
         let mut previous = FAST_SPEED;
         for position in 0..=1000 {
             let speed = decide_seen(&at(Some(position))).speed;
-            assert!(speed <= previous, "position {position}: {speed} > {previous}");
+            assert!(
+                speed <= previous,
+                "position {position}: {speed} > {previous}"
+            );
             // One position unit can cost at most 1 speed unit at the
             // defaults (400 over 750 units), so no step anywhere.
             assert!(

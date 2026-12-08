@@ -3,7 +3,12 @@
 //! the rule-based policy ([`PolicyParams`]).
 //!
 //! The strategist never sits on the 20 Hz decision path: handlers only read a
-//! copy of the shared parameters. Every proposal is clamped to the policy's
+//! copy of the shared parameters. Telemetry windows are buffered until at
+//! least [`MIN_RUNNING_SNAPSHOTS`] RUNNING snapshots have accumulated (one
+//! snapshot is not a basis for retuning), a buffered window older than
+//! [`MAX_PENDING_WINDOW_AGE`] is dropped instead of being merged into a
+//! later session, and a failed call keeps its window for the next attempt
+//! instead of consuming it. Every proposal is clamped to the policy's
 //! safety limits ([`PolicyParams::clamped`]); `lost_line_stop_after` is never
 //! changed by the model, and `derivative_gain` only when the model proposes
 //! it (an answer without it keeps the current gain). On any failure (HTTP error, timeout, bad JSON,
@@ -14,7 +19,7 @@
 //! errors or `Debug` output.
 
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::Deserialize;
@@ -37,6 +42,21 @@ pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 pub const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
 /// Perplexity Sonar on OpenRouter (listed on openrouter.ai/perplexity).
 pub const DEFAULT_MODEL: &str = "perplexity/sonar";
+
+/// Minimum RUNNING snapshots in a telemetry window before the model is
+/// asked to retune: 40 is 2 s of driving at 20 Hz, enough that the means
+/// describe a stretch of track rather than one snapshot. Windows below
+/// the threshold are buffered and merged with later ones (see
+/// [`WindowBuffer`]).
+pub const MIN_RUNNING_SNAPSHOTS: u64 = 40;
+/// Oldest a buffered, not-yet-sent window may get before it is dropped:
+/// telemetry from a session that ended a minute ago must not be merged
+/// into the next session's window and retune on stale data.
+pub const MAX_PENDING_WINDOW_AGE: Duration = Duration::from_secs(60);
+/// Minimum time between two warnings for the same strategist failure
+/// cause (repeats go to debug; a different cause warns at once), so a
+/// down endpoint cannot flood the log every period.
+const WARN_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Env var holding the OpenRouter API key; unset or blank disables the strategist.
 pub const KEY_ENV: &str = "OPENROUTER_API_KEY";
@@ -162,7 +182,8 @@ impl std::error::Error for StrategistError {}
 /// Result of one strategist step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// No RUNNING snapshots in the window: no request was made.
+    /// Fewer than [`MIN_RUNNING_SNAPSHOTS`] RUNNING snapshots accumulated:
+    /// no request was made (the window stays buffered in [`run_buffered`]).
     Skipped,
     /// The model answered; `new` (already clamped) is now in force.
     Updated {
@@ -194,23 +215,182 @@ pub fn client(cfg: &StrategistConfig) -> Result<reqwest::Client, StrategistError
         .map_err(StrategistError::Transport)
 }
 
+/// Accumulates telemetry windows until enough RUNNING snapshots have been
+/// seen to retune on, and keeps a window whose call failed so the next
+/// attempt includes it instead of silently losing that stretch of driving.
+#[derive(Debug, Default)]
+pub struct WindowBuffer {
+    pending: Option<TelemetryWindow>,
+    since: Option<Instant>,
+}
+
+/// A window that reached the threshold, with when its oldest data arrived
+/// (so restoring it after a failed call keeps its age for expiry).
+struct ReadyWindow {
+    window: TelemetryWindow,
+    since: Instant,
+}
+
+impl WindowBuffer {
+    /// An empty buffer.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add `window` (received at `now`); returns the merged window once it
+    /// holds at least [`MIN_RUNNING_SNAPSHOTS`] RUNNING snapshots. A
+    /// pending window older than [`MAX_PENDING_WINDOW_AGE`] is dropped
+    /// first, and an idle-only window does not start a buffer.
+    fn offer(&mut self, window: TelemetryWindow, now: Instant) -> Option<ReadyWindow> {
+        if self
+            .since
+            .is_some_and(|since| now.duration_since(since) > MAX_PENDING_WINDOW_AGE)
+        {
+            self.pending = None;
+            self.since = None;
+        }
+        if self.pending.is_none() && window.running_snapshots == 0 {
+            return None;
+        }
+        self.since.get_or_insert(now);
+        self.pending = Some(match self.pending.take() {
+            Some(pending) => merge_windows(pending, window),
+            None => window,
+        });
+        if self
+            .pending
+            .is_some_and(|w| w.running_snapshots >= MIN_RUNNING_SNAPSHOTS)
+        {
+            Some(ReadyWindow {
+                window: self.pending.take().unwrap(),
+                since: self.since.take().unwrap(),
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Put back a window whose call failed, keeping its original age so
+    /// repeated failures cannot keep stale data alive past the expiry.
+    fn restore(&mut self, ready: ReadyWindow) {
+        self.since = Some(match self.since {
+            Some(since) => since.min(ready.since),
+            None => ready.since,
+        });
+        self.pending = Some(match self.pending.take() {
+            Some(pending) => merge_windows(ready.window, pending),
+            None => ready.window,
+        });
+    }
+}
+
+/// Merge two windows: counts add, means are weighted by their sample
+/// counts (RUNNING snapshots for speed, line-seen ones for position).
+/// The stored means are rounded down, so a merged mean can be off by less
+/// than one unit; that is far below what retuning can act on.
+fn merge_windows(a: TelemetryWindow, b: TelemetryWindow) -> TelemetryWindow {
+    fn weighted(
+        a_mean: Option<u32>,
+        a_count: u64,
+        b_mean: Option<u32>,
+        b_count: u64,
+    ) -> Option<u32> {
+        let total = a_count + b_count;
+        if total == 0 {
+            return None;
+        }
+        let sum =
+            u64::from(a_mean.unwrap_or(0)) * a_count + u64::from(b_mean.unwrap_or(0)) * b_count;
+        Some((sum / total) as u32)
+    }
+    let seen = |w: &TelemetryWindow| w.running_snapshots.saturating_sub(w.line_lost_snapshots);
+    TelemetryWindow {
+        decisions: a.decisions.saturating_add(b.decisions),
+        running_snapshots: a.running_snapshots.saturating_add(b.running_snapshots),
+        line_lost_snapshots: a.line_lost_snapshots.saturating_add(b.line_lost_snapshots),
+        stop_commands: a.stop_commands.saturating_add(b.stop_commands),
+        mean_abs_line_position: weighted(
+            a.mean_abs_line_position,
+            seen(&a),
+            b.mean_abs_line_position,
+            seen(&b),
+        ),
+        mean_speed: weighted(
+            a.mean_speed,
+            a.running_snapshots,
+            b.mean_speed,
+            b.running_snapshots,
+        ),
+    }
+}
+
+/// Rate limiter for strategist failure warnings: the same cause warns at
+/// most once per [`WARN_INTERVAL`], a different cause warns at once.
+#[derive(Debug, Default)]
+struct WarnLimiter {
+    last: Option<(Instant, String)>,
+}
+
+impl WarnLimiter {
+    fn should_warn(&mut self, cause: &str, now: Instant) -> bool {
+        if let Some((at, last_cause)) = &self.last {
+            if last_cause == cause && now.duration_since(*at) < WARN_INTERVAL {
+                return false;
+            }
+        }
+        self.last = Some((now, cause.to_owned()));
+        true
+    }
+}
+
 /// One strategist step: ask the model for new parameters for `window` and
 /// store them (clamped) in `params`. On error `params` is left unchanged.
+/// A window below [`MIN_RUNNING_SNAPSHOTS`] is [`Outcome::Skipped`] and
+/// makes no request; use [`run_buffered`] to accumulate such windows.
 pub async fn run_once(
     client: &reqwest::Client,
     cfg: &StrategistConfig,
     params: &SharedParams,
     window: TelemetryWindow,
 ) -> Result<Outcome, StrategistError> {
-    if window.running_snapshots == 0 {
+    if window.running_snapshots < MIN_RUNNING_SNAPSHOTS {
         return Ok(Outcome::Skipped);
     }
     let old = *params.read().unwrap_or_else(|e| e.into_inner());
     let content = ask(client, cfg, &old, &window).await?;
     let new = proposal_to_params(&content, &old)?;
     *params.write().unwrap_or_else(|e| e.into_inner()) = new;
-    tracing::info!(?old, ?new, "strategist updated policy params");
+    if new != old {
+        tracing::info!(?old, ?new, "strategist updated policy params");
+    } else {
+        // Unchanged params every period would spam the info log.
+        tracing::debug!(?new, "strategist kept policy params");
+    }
     Ok(Outcome::Updated { old, new })
+}
+
+/// Buffered strategist step used by [`spawn`]: add `window` to `buffer`
+/// and call the model only once enough RUNNING snapshots have accumulated.
+/// On error the window is restored to the buffer, so the next attempt
+/// includes its counts instead of the data being consumed by the failure.
+pub async fn run_buffered(
+    client: &reqwest::Client,
+    cfg: &StrategistConfig,
+    params: &SharedParams,
+    buffer: &mut WindowBuffer,
+    window: TelemetryWindow,
+    now: Instant,
+) -> Result<Outcome, StrategistError> {
+    let Some(ready) = buffer.offer(window, now) else {
+        return Ok(Outcome::Skipped);
+    };
+    match run_once(client, cfg, params, ready.window).await {
+        Ok(outcome) => Ok(outcome),
+        Err(err) => {
+            buffer.restore(ready);
+            Err(err)
+        }
+    }
 }
 
 /// POST the chat request and return `choices[0].message.content`.
@@ -347,16 +527,30 @@ pub fn spawn(
         let mut ticker = tokio::time::interval(cfg.period);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         ticker.tick().await; // the first tick is immediate
+        let mut buffer = WindowBuffer::new();
+        let mut warn_limiter = WarnLimiter::default();
         loop {
             ticker.tick().await;
             let window = telemetry.lock().unwrap_or_else(|e| e.into_inner()).take();
-            match run_once(&client, &cfg, &params, window).await {
+            match run_buffered(&client, &cfg, &params, &mut buffer, window, Instant::now()).await {
                 Ok(Outcome::Skipped) => {
-                    tracing::debug!("strategist: no RUNNING snapshots, call skipped");
+                    tracing::debug!(
+                        "strategist: buffering telemetry below {MIN_RUNNING_SNAPSHOTS}                          RUNNING snapshots, call skipped"
+                    );
                 }
                 Ok(Outcome::Updated { .. }) => {}
                 Err(err) => {
-                    tracing::warn!(%err, "strategist call failed; keeping previous params");
+                    if warn_limiter.should_warn(&err.to_string(), Instant::now()) {
+                        tracing::warn!(
+                            %err,
+                            "strategist call failed; keeping previous params                              (same cause within 60 s logged at debug)"
+                        );
+                    } else {
+                        tracing::debug!(
+                            %err,
+                            "strategist call failed; keeping previous params"
+                        );
+                    }
                 }
             }
         }
@@ -438,5 +632,104 @@ mod tests {
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("SECRET"), "{dbg}");
         assert!(dbg.contains("<redacted>"));
+    }
+    fn window(
+        running: u64,
+        lost: u64,
+        mean_abs: Option<u32>,
+        mean_speed: Option<u32>,
+    ) -> TelemetryWindow {
+        TelemetryWindow {
+            decisions: running + 5,
+            running_snapshots: running,
+            line_lost_snapshots: lost,
+            stop_commands: 0,
+            mean_abs_line_position: mean_abs,
+            mean_speed,
+        }
+    }
+
+    #[test]
+    fn buffer_accumulates_until_threshold() {
+        // One RUNNING snapshot must not retune; windows accumulate instead.
+        let t = Instant::now();
+        let mut buffer = WindowBuffer::new();
+        assert!(buffer
+            .offer(window(1, 0, Some(100), Some(600)), t)
+            .is_none());
+        assert!(buffer
+            .offer(
+                window(MIN_RUNNING_SNAPSHOTS - 2, 0, Some(100), Some(600)),
+                t
+            )
+            .is_none());
+        let ready = buffer
+            .offer(window(1, 0, Some(100), Some(600)), t)
+            .expect("threshold reached");
+        assert_eq!(ready.window.running_snapshots, MIN_RUNNING_SNAPSHOTS);
+        // Idle-only windows do not start a buffer.
+        assert!(buffer.offer(window(0, 0, None, None), t).is_none());
+        assert!(buffer.pending.is_none());
+    }
+
+    #[test]
+    fn buffer_expires_stale_pending_window() {
+        let t = Instant::now();
+        let mut buffer = WindowBuffer::new();
+        assert!(buffer
+            .offer(
+                window(MIN_RUNNING_SNAPSHOTS - 1, 0, Some(100), Some(600)),
+                t
+            )
+            .is_none());
+        // Over a minute later the old session's data is dropped, not
+        // merged into the new session.
+        let later = t + MAX_PENDING_WINDOW_AGE + Duration::from_secs(1);
+        assert!(buffer
+            .offer(window(1, 0, Some(100), Some(600)), later)
+            .is_none());
+        let ready = buffer
+            .offer(
+                window(MIN_RUNNING_SNAPSHOTS - 1, 0, Some(100), Some(600)),
+                later,
+            )
+            .expect("new session reaches threshold on its own");
+        assert_eq!(ready.window.running_snapshots, MIN_RUNNING_SNAPSHOTS);
+    }
+
+    #[test]
+    fn restored_window_merges_into_next_attempt() {
+        // A failed call restores its window: the next ready window
+        // includes the earlier counts and weighted means.
+        let t = Instant::now();
+        let mut buffer = WindowBuffer::new();
+        let ready = buffer
+            .offer(window(50, 10, Some(100), Some(600)), t)
+            .expect("above threshold");
+        buffer.restore(ready);
+        let ready = buffer
+            .offer(window(50, 0, Some(190), Some(700)), t)
+            .expect("restored plus new is ready at once");
+        assert_eq!(ready.window.running_snapshots, 100);
+        assert_eq!(ready.window.line_lost_snapshots, 10);
+        // Seen counts 40 and 50: (40*100 + 50*190) / 90 = 150.
+        assert_eq!(ready.window.mean_abs_line_position, Some(150));
+        assert_eq!(ready.window.mean_speed, Some(650));
+    }
+
+    #[test]
+    fn warn_limiter_rate_limits_same_cause_only() {
+        let t = Instant::now();
+        let mut limiter = WarnLimiter::default();
+        assert!(limiter.should_warn("HTTP status 500", t));
+        assert!(!limiter.should_warn("HTTP status 500", t + Duration::from_secs(5)));
+        // A different cause warns at once.
+        assert!(limiter.should_warn("request timed out", t + Duration::from_secs(6)));
+        assert!(!limiter.should_warn("request timed out", t + Duration::from_secs(7)));
+        // After the interval the same cause warns again.
+        assert!(limiter.should_warn(
+            "request timed out",
+            t + Duration::from_secs(6) + WARN_INTERVAL
+        ));
     }
 }

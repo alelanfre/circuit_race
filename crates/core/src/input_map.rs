@@ -7,7 +7,8 @@
 //! - short press (debounced press, then debounced release before
 //!   [`LONG_PRESS_MS`]): [`InputEvent::Start`] on the release;
 //! - long press (held [`LONG_PRESS_MS`]): [`InputEvent::CalibrationReset`]
-//!   once, while still held; the release then emits nothing.
+//!   once, while still held (or on the release, if no held sample observed
+//!   the full hold); the release then emits nothing else.
 //!
 //! While the car is running a press is always [`InputEvent::Stop`], at once.
 //!
@@ -158,9 +159,21 @@ impl InputMapper {
                 None
             }
             // Debounced release: a short press that began while not running.
+            // A press that reached the long-press time but whose held samples
+            // never showed it (e.g. the release settled in the same step the
+            // hold crossed LONG_PRESS_MS) is a calibration reset, never a
+            // START: the duration is judged here too, not only while held.
             (true, false) => {
-                let short = self.press_since_ms.take().is_some() && !self.long_fired;
-                (short && !running).then_some(InputEvent::Start)
+                let since = self.press_since_ms.take()?;
+                if running || self.long_fired {
+                    return None;
+                }
+                if now_ms.saturating_sub(since) >= self.long_press_ms {
+                    self.long_fired = true;
+                    Some(InputEvent::CalibrationReset)
+                } else {
+                    Some(InputEvent::Start)
+                }
             }
             // Still held: long press -> calibration reset, once.
             (true, true) => {
@@ -272,6 +285,30 @@ mod tests {
         assert_eq!(m.update(true, 3250, false), None);
         assert_eq!(m.update(false, 3300, false), None);
         assert_eq!(m.update(false, 3350, false), Some(InputEvent::Start));
+    }
+
+    #[test]
+    fn hold_crossing_long_press_as_it_releases_resets_never_starts() {
+        // Regression: raw press at t=100, raw release at t=2100, sampled
+        // every 50 ms. The debounced press starts at t=150 and the debounced
+        // release lands at t=2150, exactly LONG_PRESS_MS later, so no held
+        // sample ever observes the full hold. The release must still be a
+        // calibration reset, not a START.
+        let mut m = released_mapper();
+        let mut events = Vec::new();
+        for t in (100..=2100).step_by(50) {
+            if let Some(event) = m.update(t < 2100, t, false) {
+                events.push((t, event));
+            }
+        }
+        assert_eq!(
+            m.update(false, 2150, false),
+            Some(InputEvent::CalibrationReset)
+        );
+        assert!(
+            events.is_empty(),
+            "no event (and no START) before the release: {events:?}"
+        );
     }
 
     #[test]

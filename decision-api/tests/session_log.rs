@@ -34,6 +34,8 @@ fn state_json(mutate: impl FnOnce(&mut CarState)) -> String {
         calibrated: true,
         state: RunState::Running,
         line_position: Some(0),
+        sensors: [0, 900, 0, 0, 0],
+        sensor_count: 3,
         ..CarState::default()
     };
     mutate(&mut state);

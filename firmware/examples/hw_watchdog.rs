@@ -108,7 +108,11 @@ fn main() -> ! {
                     );
                 }
             } else {
-                println!("TEST hw_watchdog PASS timing skipped (no timestamp kept across reset)");
+                // Not a PASS: the reset happened but its timing was not
+                // verified. The runner treats any SKIP as not-passed.
+                println!(
+                    "TEST hw_watchdog SKIP timing not verified (no timestamp kept across reset)"
+                );
             }
             println!("TEST hw_watchdog DONE");
             // Do NOT arm the watchdog again: idle forever.
