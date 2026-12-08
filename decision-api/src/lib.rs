@@ -8,7 +8,11 @@
 //! ([`AppConfig::token`], from `DECISION_API_TOKEN` in the binary), every
 //! `POST /v1/decide` must carry `Authorization: Bearer <token>`; otherwise
 //! the answer is `401` before the body is even parsed. The comparison is
-//! constant-time and the token is never logged. `/health` stays open.
+//! constant-time and the token is never logged. `/health` stays open. It is
+//! one shared secret for all cars, sent in plain HTTP: it keeps casual LAN
+//! devices out, but it does not authenticate the API to the car and does not
+//! resist sniffing or a man-in-the-middle on the same network. The binary
+//! refuses to start with a token shorter than [`MIN_TOKEN_BYTES`].
 //!
 //! Status codes:
 //! - `200`: decision returned.
@@ -27,9 +31,8 @@
 //! Version rule: the car and the API must speak the same protocol version.
 //! A request whose `version` is not exactly [`PROTOCOL_VERSION`] is rejected
 //! rather than guessed at, so a firmware/API mismatch is loud, not silent.
-//! A mismatch is logged as a warning at most once per
-//! `VERSION_WARN_INTERVAL` (others at debug level), so cars sending 20
-//! requests per second do not flood the log.
+//! A mismatch is logged as a warning at most once per minute (others at
+//! debug level), so cars sending 20 requests per second do not flood the log.
 //!
 //! Line-lost streak: the router keeps one counter of consecutive RUNNING
 //! snapshots without the line per `car_id` (protocol v2), reset when the line
@@ -79,17 +82,25 @@ const MAX_BODY_BYTES: usize = 1024;
 // Compile-time guard: the largest state the car can send must always fit.
 const _: () = assert!(MAX_STATE_JSON_LEN <= MAX_BODY_BYTES);
 
-/// Minimum time between two version-mismatch warnings (others go to debug).
-const VERSION_WARN_INTERVAL: Duration = Duration::from_secs(60);
+/// Minimum accepted length of the car token, in bytes. Enforced by the
+/// binary at startup (a shorter `DECISION_API_TOKEN` refuses to start, so a
+/// guessable secret is never silently in force); the router itself accepts
+/// whatever [`AppConfig::token`] it is given, for tests.
+pub const MIN_TOKEN_BYTES: usize = 16;
 
-/// When the last version-mismatch warning was logged.
+/// Minimum time between two repeated warnings of the same kind (others go
+/// to debug), so a car at 20 requests per second cannot flood the log.
+const WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// When the last version-mismatch / unauthorized warning was logged.
 static LAST_VERSION_WARN: Mutex<Option<Instant>> = Mutex::new(None);
+static LAST_UNAUTHORIZED_WARN: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// `true` if a version-mismatch warning may be logged now (rate limit).
-fn version_warn_due() -> bool {
-    let mut last = LAST_VERSION_WARN.lock().unwrap_or_else(|e| e.into_inner());
+/// `true` if a warning tracked by `last` may be logged now (rate limit).
+fn warn_due(last: &Mutex<Option<Instant>>) -> bool {
+    let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
-    if last.is_some_and(|t| now.duration_since(t) < VERSION_WARN_INTERVAL) {
+    if last.is_some_and(|t| now.duration_since(t) < WARN_INTERVAL) {
         return false;
     }
     *last = Some(now);
@@ -154,7 +165,9 @@ struct AppState {
 #[derive(Clone, Default)]
 pub struct AppConfig {
     /// Car token: when `Some`, `POST /v1/decide` requires
-    /// `Authorization: Bearer <token>` and answers `401` otherwise.
+    /// `Authorization: Bearer <token>` and answers `401` otherwise. One
+    /// shared secret for all cars; use at least [`MIN_TOKEN_BYTES`] bytes
+    /// (the binary enforces this for `DECISION_API_TOKEN`).
     pub token: Option<String>,
 }
 
@@ -218,7 +231,20 @@ async fn require_token(
         .and_then(|v| v.as_bytes().strip_prefix(b"Bearer "));
     match presented {
         Some(token) if constant_time_eq(token, &expected) => next.run(request).await,
-        _ => (StatusCode::UNAUTHORIZED, "missing or invalid token").into_response(),
+        _ => {
+            // Never log the presented or expected token. Rate-limited: a
+            // misconfigured car retries at 20 Hz, a guessing attacker much
+            // faster; either way one warning per minute leaves a trace.
+            if warn_due(&LAST_UNAUTHORIZED_WARN) {
+                tracing::warn!(
+                    "rejected POST /v1/decide: missing or invalid car token \
+                     (repeats within 60 s logged at debug)"
+                );
+            } else {
+                tracing::debug!("rejected POST /v1/decide: missing or invalid car token");
+            }
+            (StatusCode::UNAUTHORIZED, "missing or invalid token").into_response()
+        }
     }
 }
 
@@ -298,7 +324,7 @@ async fn decide(
     Json(state): Json<CarState>,
 ) -> Result<Json<Command>, (StatusCode, &'static str)> {
     if state.version != PROTOCOL_VERSION {
-        if version_warn_due() {
+        if warn_due(&LAST_VERSION_WARN) {
             tracing::warn!(
                 version = state.version,
                 expected = PROTOCOL_VERSION,

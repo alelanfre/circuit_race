@@ -9,7 +9,7 @@ Circuit Race: autonomous miniature race cars driven by an AI agent. Onboard cont
 ## Security rules (non-negotiable)
 
 - **Never** commit API keys, tokens, passwords, or credentials in any file, commit message, or branch.
-- Secrets live only on the device (chip) or in environment variables / a local untracked `.env` file.
+- Secrets live only in environment variables / a local untracked `.env` file. Note: firmware build-time values (`WIFI_PASSWORD`, `CAR_TOKEN`) end up in plain text inside the firmware image, so never share an ELF/BIN built with real values.
 - The `.env` file must be listed in `.gitignore`.
 - If a secret is accidentally committed, rotate it immediately and purge it from git history.
 - Do not log raw sensor dumps or personal data to the repository.
