@@ -30,7 +30,7 @@ The philosophy: build the brain small, test it safely, and design the architectu
 
 ## Software (planned)
 
-- **Firmware**: Rust on the controller. Reads sensors, exposes a physical input mapping layer, sends state to the agent, receives commands, drives actuators.
+- **Firmware**: Rust on the controller. Reads sensors, exposes a physical input mapping layer, sends state to the agent, receives commands, drives actuators. No interpreter, no garbage collection pauses: hard real-time on a fast chassis.
 - **Agent loop**: Periodic cycle: collect state -> call Decision API -> parse command -> act.
 - **Safety**: Watchdog and timeout so the car stops if the agent is unreachable.
 
@@ -38,7 +38,7 @@ The philosophy: build the brain small, test it safely, and design the architectu
 
 1. Glossary and architecture freeze (this commit).
 2. Hardware prototype: motor + servo + one sensor on a breadboard.
-3. Firmware v0: manual control via physical input mapping.
+3. Firmware v0: manual control via physical input mapping, written in Rust.
 4. Agent integration: first autonomous lap on a simple track.
 5. Mini 4WD chassis integration and race events.
 
