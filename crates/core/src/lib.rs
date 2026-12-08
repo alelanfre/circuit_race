@@ -14,12 +14,14 @@
 //! - [`motor`]: speed (0..=1000) to PWM duty conversion.
 //! - [`throttle`]: acceleration limit and minimum effective duty.
 //! - [`protocol`]: wire types exchanged with the Decision API (JSON).
+//! - [`http`]: HTTP/1.1 framing of `POST /v1/decide` for the WiFi agent.
 //! - [`control`]: the main-loop body minus hardware.
 //! - [`start_refusal`]: why a START press was refused (for the log).
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 #![forbid(unsafe_code)]
 
 pub mod control;
+pub mod http;
 pub mod input_map;
 pub mod line;
 pub mod motor;
