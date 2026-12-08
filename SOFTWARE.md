@@ -18,11 +18,15 @@ crates/core/src/          (circuit-race-core, no_std, zero heap)
   protocol.rs     CarState / Command JSON types (serde, PROTOCOL_VERSION 2)
   http.rs         HTTP/1.1 framing of POST /v1/decide for the WiFi agent (no heap)
   control.rs      Controller::step: the main loop body minus hardware
+  battery.rs      Battery mV from the calibrated sense-pin mV (x2 divider, plausibility bounds)
+  font.rs         Hand-made 5x7 ASCII font (0x20..=0x7E) for the OLED
+  display.rs      1024-byte OLED frame buffer, text rows, status page (render_status)
   start_refusal.rs RefusalReason: why a START press was refused (log text)
 firmware/src/             (not in the workspace)
   main.rs         Init, 20 Hz loop, ~1 Hz status log
   pins.rs         Single source of pin constants
-  hal_adapters.rs Core traits on esp-hal LEDC PWM / GPIO / ADC1
+  hal_adapters.rs Core traits on esp-hal LEDC PWM / GPIO / ADC1 (AnalogInputs: IR + battery)
+  oled.rs         SSD1306 on I2C0, one page per cycle (feature oled)
   agent_client.rs AgentClient trait + LocalStubAgent (+ SerialAgent, feature serial-agent)
   wifi_agent.rs   WifiAgent: WiFi + embassy-net + HTTP on core 1 (feature wifi-agent)
 decision-api/src/         (axum server)
@@ -35,11 +39,12 @@ decision-api/src/         (axum server)
 
 Runs at 20 Hz (`CONTROL_PERIOD_MS = 50`):
 
-1. Read button, IR sensors and battery (battery is not fitted yet, reads as unknown).
+1. Read button, IR sensors and battery (battery is not fitted yet, reads as unknown; see "Battery sense").
 2. `Controller::step(inputs)`, where inputs include the command received since the last cycle.
 3. `motor.set_duty(out.duty)`. `out.duty` comes from the shaped speed (see "Throttle shaping"), not straight from the agent command.
 4. `agent.send(&out.car_state)` queues the snapshot; the next cycle starts with `agent.poll()`, which returns the newest reply received (non-blocking).
 5. Log status about once per second (every 20 cycles; every 100 cycles = 5 s with `wifi-agent`).
+6. With feature `oled`: push one 128-byte page to the status display (see "Status display").
 
 The firmware boots in IDLE with motor duty 0.
 
@@ -63,7 +68,24 @@ Sequence rules (`crates/core/src/control.rs`):
 - A STOP flag from the current session is honored even if its `seq` is a duplicate or out of order.
 - "Newer" uses serial-number arithmetic: the distance `seq - last` modulo 2^32 must be in `1..=2^31-1` (`SEQ_HALF_RANGE = u32::MAX / 2`), so it keeps working when `seq` wraps around.
 
-Battery sense is not fitted yet (`BATTERY_SENSE_FITTED = false`, the firmware uses `NoBattery`), so the battery reads as unknown and the brownout path cannot trigger on the current hardware.
+## Battery sense
+
+The 1S LiPo logic battery goes to GPIO7 (ADC1_CH6) through a 2:1 divider (two equal resistors). `hal_adapters::AnalogInputs` owns the single ADC1 driver and reads both the three IR pins (raw counts, no calibration) and, when fitted, GPIO7. GPIO7 uses 11 dB attenuation and esp-hal's curve calibration (`AdcCalCurve`: eFuse line fit plus Espressif's error polynomial), so `read_blocking` returns the pin voltage in mV. `read_mv` takes `BATTERY_SAMPLES = 3` conversions back to back and `circuit_race_core::battery::battery_mv_from_pin_samples` uses their median, so one noisy, near-0 or wrapped conversion cannot fake (or hide) a brownout; the brownout stop itself stays immediate. `battery_mv_from_pin_mv` then multiplies by `DIVIDER_RATIO = 2` (saturating) and returns `None` outside `MIN_PLAUSIBLE_MV..=MAX_PLAUSIBLE_MV` (2500..=4500 mV): an open divider (near 0 mV) or a calibration underflow (wraps to ~65535) reads as unknown, never as a fake brownout. A real but sagging cell (2500-3299 mV) is reported and stops the car through `BROWNOUT_MV`.
+
+Status today: not fitted (`pins::BATTERY_SENSE_FITTED = false`). `main.rs` then passes `None` to `AnalogInputs::new`, GPIO7 is never configured, `read_mv()` returns `None`, and the brownout path cannot trigger. The fitted branch is still type-checked in every build (a plain `if` on the constant). To enable it after soldering the divider: set the constant to `true`, rebuild, and compare the `battery_mv` the car reports with a multimeter.
+
+ADC note: esp-hal writes the calibration init code before each conversion when it changes between pins. With the battery fitted, the IR reads (init code 0) and the battery read (eFuse code) alternate, costing two short regi2c writes per cycle; `AnalogInputs::new` does one warm-up read so every cycle, the first included, sees the same sequence.
+
+## Status display
+
+Optional SSD1306 128x64 OLED on I2C0 (SDA GPIO8, SCL GPIO9, 400 kHz, address 0x3C), behind the Cargo feature `oled` (off by default; combines with the default build, `serial-agent` and `wifi-agent`). Dependencies: `ssd1306` 0.10.0 without its `graphics` feature, `display-interface` / `display-interface-i2c` 0.5.0. No embedded-graphics: the font (`crates/core/src/font.rs`, hand-made 5x7) and the 1024-byte frame (`crates/core/src/display.rs`) are our own and host-tested.
+
+- Boot: the panel is initialised once, before the TIMG0 watchdog is armed. If it does not answer, the log shows `oled: not found (...)` once and the loop runs without it.
+- Every 10 cycles (500 ms) the status text is rendered into the RAM frame (no I2C).
+- Every cycle exactly one 128-byte page is sent (page start, column 0, 8 writes of 16 data bytes): ~3.5 ms on the bus, a full screen every 8 cycles (400 ms).
+- Each I2C write has a 5 ms software timeout. The first bus error at run time logs `oled: lost (...)` and disables the display for the rest of the session.
+
+See [DISPLAY.md](DISPLAY.md) for the page layout.
 
 ## Line sensing
 
