@@ -77,7 +77,7 @@ cargo run -p decision-api
 - Bind address from env `DECISION_API_ADDR` (default `127.0.0.1:8080`).
 - The default is loopback only. To let the car reach the API over WiFi, set `DECISION_API_ADDR=0.0.0.0:8080` and `DECISION_API_TOKEN` (at least 16 bytes; the server refuses to start with a shorter one) to the same value as `CAR_TOKEN` in the firmware. It is one shared secret over plain HTTP, so use it only on a trusted LAN; see SOFTWARE.md, "WiFi agent".
 - Log level via `RUST_LOG` (default `info`).
-- Optional LLM strategist: set `OPENROUTER_API_KEY` (and optionally `OPENROUTER_MODEL`, default `perplexity/sonar`) to let an LLM retune the policy every 5 s within fixed safety limits; unset, the API runs the default policy. See `decision-api/.env.example` and SOFTWARE.md, "LLM strategist (OpenRouter)". Keep the key in your shell or an untracked `.env`.
+- Optional LLM strategist: set `OPENROUTER_API_KEY` (and optionally `OPENROUTER_MODEL`, default `perplexity/sonar`) to let an LLM retune the policy every 5 s within fixed safety limits; `OPENROUTER_STRATEGIST=decisions` selects the opt-in alpha Decisions backend instead of chat (see SOFTWARE.md); unset, the API runs the default policy. See `decision-api/.env.example` and SOFTWARE.md, "LLM strategist (OpenRouter)". Keep the key in your shell or an untracked `.env`.
 - Optional session log: set `DECISION_API_SESSION_LOG` to a path to append one JSON Lines record per decision (never the token); unset, no file is created. Summarize a log offline with `cargo run -p decision-api --bin session-replay -- session.jsonl`. See SOFTWARE.md, "Session log and replay".
 - `GET /health` returns `ok`.
 - `POST /v1/decide` takes a car state and returns a command.
