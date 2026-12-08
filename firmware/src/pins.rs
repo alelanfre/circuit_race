@@ -16,6 +16,8 @@
 use esp_hal::peripherals::{
     Peripherals, ADC1, GPIO11, GPIO12, GPIO13, GPIO4, GPIO5, GPIO6, LEDC, TIMG0,
 };
+#[cfg(feature = "wifi-agent")]
+use esp_hal::peripherals::{CPU_CTRL, FROM_CPU_INTR0, FROM_CPU_INTR1, TIMG1, WIFI};
 #[cfg(feature = "serial-agent")]
 use esp_hal::peripherals::{GPIO44, UART0};
 
@@ -90,6 +92,27 @@ pub struct BoardPins {
     /// UART0 RX pin, GPIO44.
     #[cfg(feature = "serial-agent")]
     pub uart0_rx: GPIO44<'static>,
+    /// WiFi agent only (no GPIO): the peripherals esp-rtos and esp-radio
+    /// need. See `wifi_agent.rs` and pins.md.
+    #[cfg(feature = "wifi-agent")]
+    pub wifi: WifiPeripherals,
+}
+
+/// Peripherals used by the WiFi agent (feature `wifi-agent`). None of them
+/// is a pin.
+#[cfg(feature = "wifi-agent")]
+pub struct WifiPeripherals {
+    /// Timer group 1: its timer 0 is the esp-rtos scheduler tick and
+    /// embassy-time alarm. TIMG0 stays reserved for the motor watchdog.
+    pub timg1: TIMG1<'static>,
+    /// Software interrupt 0: esp-rtos context switches on core 0.
+    pub sw_int0: FROM_CPU_INTR0<'static>,
+    /// Software interrupt 1: esp-rtos context switches on core 1.
+    pub sw_int1: FROM_CPU_INTR1<'static>,
+    /// CPU control: starts the second core (APP CPU) for the network stack.
+    pub cpu_ctrl: CPU_CTRL<'static>,
+    /// The WiFi radio.
+    pub radio: WIFI<'static>,
 }
 
 impl BoardPins {
@@ -110,6 +133,14 @@ impl BoardPins {
             uart0: p.UART0,
             #[cfg(feature = "serial-agent")]
             uart0_rx: p.GPIO44,
+            #[cfg(feature = "wifi-agent")]
+            wifi: WifiPeripherals {
+                timg1: p.TIMG1,
+                sw_int0: p.FROM_CPU_INTR0,
+                sw_int1: p.FROM_CPU_INTR1,
+                cpu_ctrl: p.CPU_CTRL,
+                radio: p.WIFI,
+            },
         }
     }
 }
