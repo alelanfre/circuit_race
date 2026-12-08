@@ -40,8 +40,12 @@ Residual: a tap shorter than one control period (50 ms) that falls between two s
 
 ## IR calibration is never reset
 
-**Status:** open
+**Status:** RESOLVED (long press, `LONG_PRESS_MS = 2000`, in `crates/core/src/input_map.rs`; handled in `crates/core/src/control.rs`; START moved to the release of a short press so a long press can be told apart)
 **Priority:** medium
+
+**Resolution:** holding the button 2 s while not RUNNING emits `CalibrationReset`: the controller forgets min/max and returns to IDLE, where the calibration is learned again. Rejecting single-sample outliers is still an option once the real IR array is on the bench.
+
+**Original problem:**
 
 `Calibration` (`crates/core/src/line.rs`) records min/max only while IDLE and only widens. The car enters IDLE only at boot, so a reading spike (reflection, the car held off the track) skews min/max for the whole session until a reboot, and `line_position` may stay `None`.
 

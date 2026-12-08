@@ -1,6 +1,6 @@
 # Roadmap
 
-Status notes: "code done" means the software is written and its logic is covered by host tests (`cargo test`). Hardware wiring and bench tests are tracked separately and are still pending unless marked otherwise.
+Status notes: "code done" means the software is written and its logic is covered by host tests (`cargo test`). "Bench-verified" means checked on the ESP32-S3 with the self-tests in `firmware/examples/` (`firmware/hwtest.ps1`, see SOFTWARE.md). Hardware wiring and bench tests are tracked separately and are still pending unless marked otherwise.
 
 ## Milestone 0 - Foundation (done)
 
@@ -13,26 +13,26 @@ Status notes: "code done" means the software is written and its logic is covered
 ## Milestone 1 - Breadboard prototype
 
 - [ ] Wire ESP32-S3 + DRV8833 + one TCRT5000 sensor + button on a breadboard.
-- [x] Rust firmware: PWM motor control from a hardcoded speed value (code done, speed-to-duty mapping host-tested; bench test pending).
-- [ ] Verify motor response and sensor reading over serial.
+- [x] Rust firmware: PWM motor control from a hardcoded speed value (code done, host-tested; PWM duty on GPIO11 bench-verified with `hw_pwm` at 25/50/75/99.9 %, no motor wired yet).
+- [ ] Verify motor response and sensor reading over serial (ADC1 reads and loop timing bench-verified with `hw_adc_timing`; real motor and TCRT5000 still to wire).
 - [x] Document pin mapping in `pins.md` (mirrors `firmware/src/pins.rs`).
 
 ## Milestone 2 - Physical input mapping
 
-- [x] Button pin-to-ground = START/STOP events in firmware (code done, host-tested; hardware wiring pending).
+- [x] Button pin-to-ground = START/STOP events in firmware (code done, host-tested; GPIO13 pull-up bench-verified, button not wired yet: `hw_inputs` reports SKIP).
 - [x] State machine: IDLE -> RUNNING -> STOPPED (code done, host-tested).
-- [x] Safety: speed watchdog holds the last speed for 300 ms, ramps to zero over 500 ms, then stays stopped until a physical START (code done, host-tested; bench test pending). Physical STOP and brownout cut the motor with no ramp (STOP acts on the first 50 ms button sample; hardware watchdog 200 ms and reset on panic; bench test pending).
+- [x] Safety: speed watchdog holds the last speed for 300 ms, ramps to zero over 500 ms, then stays stopped until a physical START (code done, host-tested; bench test pending). Physical STOP and brownout cut the motor with no ramp (STOP acts on the first 50 ms button sample). Hardware watchdog 200 ms and motor-off reset on panic bench-verified with `hw_watchdog` and `hw_panic`; speed watchdog on a real motor still pending.
 
 ## Milestone 3 - Sensor fusion
 
 - [ ] 3-sensor IR array on printed bumper.
 - [x] Line position calculation (weighted average) (code done, host-tested).
-- [ ] Sensor calibration routine. Today: implicit min/max that accumulates while IDLE and is only reset by a reboot (code done, host-tested). Pending: explicit sweep procedure and a reset, so one noise spike cannot skew a whole session.
+- [x] Sensor calibration routine: min/max learned while IDLE by sweeping the sensors (minimum span 1000 counts, START refused until calibrated), reset with a 2 s button press while not running (code done, host-tested; real IR array still to wire).
 
 ## Milestone 4 - Agent integration
 
 - [x] Decision API endpoint: local axum server skeleton with `POST /v1/decide`, `GET /health` and a rule-based policy (code done, tested). Hosting choice (cloud function or local server) still open.
-- [ ] Agent client in firmware: POST sensor state, receive speed command. Only a local stub agent exists so far (fixed speed 300); the WiFi client is open.
+- [ ] Agent client in firmware: POST sensor state, receive speed command. Only a local stub agent exists so far (speed 300 while the line is seen, STOP after 3 snapshots without it); the WiFi client is open.
 - [ ] End-to-end: first autonomous lap on a simple taped track.
 - [ ] Latency measurement and watchdog tuning.
 

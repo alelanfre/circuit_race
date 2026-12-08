@@ -60,7 +60,7 @@ Safety:
 Bench checks over serial (status line about once per second):
 
 - `raw=[..]` shows the IR readings left to right, after `IR_INVERT_RAW` and before calibration. Hold a sensor over the black line and then over the background. The core expects the value to rise over the line. If it drops instead, set `IR_INVERT_RAW = true` in `firmware/src/hal_adapters.rs`.
-- `cal=true|false` shows whether the line calibration is valid. Calibration learns min and max only while IDLE: sweep every sensor across line and background until `cal=true`. Until then `line=None`.
+- `cal=true|false` shows whether the line calibration is valid. Calibration learns min and max only while IDLE: sweep every sensor across line and background until `cal=true`. Until then `line=None`. To start over (e.g. after a reflection skewed it), hold the button 2 s while the car is not running: the log shows `event CalibrationReset -> Idle`. START is a short press and fires on release.
 - Verified on hardware with the self-tests (SOFTWARE.md, "Hardware self-tests"): boot in IDLE with duty 0, PWM duty on GPIO11, a loop stall over 200 ms resets the chip, a panic resets the chip. Still unverified: a button press gives speed 300 and STOP cuts the motor (needs the button and IR sensors wired).
 
 ## Toolchain pins

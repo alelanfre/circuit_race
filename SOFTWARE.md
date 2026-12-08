@@ -66,12 +66,13 @@ While IDLE the controller records min/max per sensor (calibration). Calibration 
 
 ## State machine and button
 
-IDLE -> RUNNING -> STOPPED. START works from IDLE or STOPPED; STOP from IDLE or RUNNING. One button: a press while running is STOP, otherwise START.
+IDLE -> RUNNING -> STOPPED, and STOPPED -> IDLE on a calibration reset. START works from IDLE or STOPPED; STOP from IDLE or RUNNING. One button: a press while running is STOP; otherwise a short press is START (on release) and a long press (`LONG_PRESS_MS = 2000`) is a calibration reset.
 
 Button timing (real behavior): the firmware samples the button once per control cycle (20 Hz, every 50 ms).
 
-- STOP (while RUNNING): fast path, no debounce. The first LOW sample after a debounced release stops the car in that same cycle, so STOP takes effect 0-50 ms after the press. A button still held from the START press does not count; it must be released first. A press that lands in the brownout cycle is still a STOP (it never turns into a START). Trade-off: one noisy LOW sample stops the car (fail-safe); check for false stops on the bench.
-- START (IDLE or STOPPED): debounced (`DEBOUNCE_MS = 30`). A level is accepted only when it is unchanged after 30 ms, which can be confirmed only at the next sample, so START needs LOW on two consecutive samples: hold the button about 100 ms.
+- STOP (while RUNNING): fast path, no debounce. The first LOW sample after a debounced release stops the car in that same cycle, so STOP takes effect 0-50 ms after the press. A press that lands in the brownout cycle is still a STOP (it never turns into a START). The release of a STOP press, however long it was held, does nothing. Trade-off: one noisy LOW sample stops the car (fail-safe); check for false stops on the bench.
+- START (IDLE or STOPPED): short press, fired on the debounced release (`DEBOUNCE_MS = 30`). A level is accepted only when it is unchanged after 30 ms, which can be confirmed only at the next sample, so the press needs LOW on two consecutive samples (about 100 ms) and START comes 50-100 ms after the release.
+- Calibration reset (IDLE or STOPPED): hold the button 2 s. The car forgets the IR min/max, goes to IDLE (stop reason cleared) and learns the calibration again; the release then does nothing. Sweep the sensors before the next START.
 
 History: [issues.md](issues.md) ("STOP button latency").
 
