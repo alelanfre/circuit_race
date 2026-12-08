@@ -52,6 +52,16 @@ const LOG_EVERY_CYCLES: u32 = 100;
 /// motor within a fraction of a second.
 const HW_WATCHDOG_TIMEOUT_MS: u64 = 200;
 
+/// Consecutive overrun cycles (work not done within the 50 ms slot) after
+/// which the loop is declared broken: duty is cut and the hardware
+/// watchdog is deliberately starved so the chip resets into IDLE. One
+/// overrun is a hiccup (a ~18 ms status line on UART0, a WiFi ISR burst)
+/// and two can coincide; three in a row means the loop sustainably cannot
+/// keep 20 Hz, so button/sensor sampling and the software watchdog are
+/// degraded while each individual cycle still feeds the 200 ms hardware
+/// watchdog and would otherwise keep the car driving indefinitely.
+const MAX_CONSECUTIVE_OVERRUNS: u32 = 3;
+
 #[esp_hal::main]
 fn main() -> ! {
     // Hardware watchdogs: esp-hal 1.2.0 `esp_hal::init` (src/lib.rs, "Disable
@@ -117,6 +127,9 @@ fn main() -> ! {
     let mut cycle: u32 = 0;
     // Cycles that overran their 50 ms slot (wrapping, reported once per second).
     let mut overruns: u32 = 0;
+    // Overruns in a row; reset by any on-time cycle. See
+    // MAX_CONSECUTIVE_OVERRUNS.
+    let mut consecutive_overruns: u32 = 0;
     let mut prev_state = controller.state();
     // Armed last: init failures above park in `halt()` with the motor never
     // enabled and are not reset-looped.
@@ -182,6 +195,23 @@ fn main() -> ! {
         if now > next_ms {
             next_ms = now;
             overruns = overruns.wrapping_add(1);
+            consecutive_overruns += 1;
+        } else {
+            consecutive_overruns = 0;
+        }
+        if consecutive_overruns >= MAX_CONSECUTIVE_OVERRUNS {
+            // Sustained slow loop: cut the motor now, then stop feeding
+            // the hardware watchdog so it resets the chip (boots IDLE,
+            // physical START required). Spinning here also stops the
+            // agent link, so no stale command can re-drive the motor.
+            motor.set_duty(0);
+            println!(
+                "fatal: {} consecutive cycle overruns, duty cut, hardware watchdog will reset",
+                consecutive_overruns
+            );
+            loop {
+                core::hint::spin_loop();
+            }
         }
         while clock.now_ms() < next_ms {
             core::hint::spin_loop();

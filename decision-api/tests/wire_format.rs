@@ -70,6 +70,8 @@ fn running_state() -> CarState {
         seq: 42,
         calibrated: true,
         line_position: Some(0),
+        sensors: [0, 900, 0, 0, 0],
+        sensor_count: 3,
         state: RunState::Running,
         ..CarState::default()
     }
@@ -80,11 +82,10 @@ async fn firmware_request_gets_a_parseable_command_over_tcp() {
     let (host, server) = start_api().await;
     // Blocking std socket I/O on a worker thread; the server runs on the
     // other one.
-    let reply = tokio::task::spawn_blocking(move || {
-        exchange(&host, Some(WIRE_TOKEN), &running_state())
-    })
-    .await
-    .unwrap();
+    let reply =
+        tokio::task::spawn_blocking(move || exchange(&host, Some(WIRE_TOKEN), &running_state()))
+            .await
+            .unwrap();
     server.abort();
 
     let response = parse_response(&reply).unwrap().unwrap();

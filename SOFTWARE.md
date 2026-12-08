@@ -68,7 +68,7 @@ Sequence rules (`crates/core/src/control.rs`):
 - A STOP flag from the current session is honored even if its `seq` is a duplicate or out of order.
 - "Newer" uses serial-number arithmetic: the distance `seq - last` modulo 2^32 must be in `1..=2^31-1` (`SEQ_HALF_RANGE = u32::MAX / 2`), so it keeps working when `seq` wraps around.
 
-Battery sense is not fitted yet (`BATTERY_SENSE_FITTED = false`, the firmware uses `NoBattery`), so the battery reads as unknown and the brownout path cannot trigger on the current hardware.
+Battery sense is not fitted yet (`BATTERY_SENSE_FITTED = false`, the firmware uses `NoBattery`), so the battery reads as unknown and the brownout path cannot trigger on the current hardware. Setting `BATTERY_SENSE_FITTED = true` is a compile error until an ADC battery adapter exists and is wired in, so the flag cannot claim protection that is not there.
 
 ## Line sensing
 
@@ -80,7 +80,7 @@ IDLE -> RUNNING -> STOPPED, and STOPPED -> IDLE on a calibration reset. START wo
 
 Button timing (real behavior): the firmware samples the button once per control cycle (20 Hz, every 50 ms).
 
-- STOP (while RUNNING): fast path, no debounce. The first LOW sample after a debounced release stops the car in that same cycle, so STOP takes effect 0-50 ms after the press. A press that lands in the brownout cycle is still a STOP (it never turns into a START). The release of a STOP press, however long it was held, does nothing. Trade-off: one noisy LOW sample stops the car (fail-safe); check for false stops on the bench.
+- STOP (while RUNNING): fast path, no debounce. The first LOW sample after a debounced release stops the car in that same cycle, so STOP takes effect 0-50 ms after the press. A press that lands in the brownout cycle is still a STOP (it never turns into a START). The release of a STOP press, however long it was held, does nothing. Trade-off: one noisy LOW sample stops the car (fail-safe); check for false stops on the bench. **Hold the button for more than 50 ms (until the car stops):** a tap shorter than the 50 ms sample period can fall entirely between two samples and be missed. Latching such a tap would need a GPIO interrupt; that is future hardware work, not implemented.
 - START (IDLE or STOPPED): short press, fired on the debounced release (`DEBOUNCE_MS = 30`). A level is accepted only when it is unchanged after 30 ms, which can be confirmed only at the next sample, so the press needs LOW on two consecutive samples (about 100 ms) and START comes 50-100 ms after the release.
 - Calibration reset (IDLE or STOPPED): hold the button 2 s. The car forgets the IR min/max, goes to IDLE (stop reason cleared) and learns the calibration again; the release then does nothing. Sweep the sensors before the next START.
 
@@ -114,7 +114,7 @@ Physical STOP and brownout cut the motor with no ramp, in the cycle where they a
 
 The software watchdog above only works while the main loop runs. Two firmware mechanisms cover a hung or crashed loop (`firmware/src/main.rs`):
 
-- Hardware watchdog: the TIMG0 main watchdog (MWDT) is armed right before the control loop with `HW_WATCHDOG_TIMEOUT_MS = 200` (4 control periods) and fed once per finished cycle. If the loop stalls for more than 200 ms, stage 0 resets the whole chip.
+- Hardware watchdog: the TIMG0 main watchdog (MWDT) is armed right before the control loop with `HW_WATCHDOG_TIMEOUT_MS = 200` (4 control periods) and fed once per finished cycle. If the loop stalls for more than 200 ms, stage 0 resets the whole chip. A loop that is merely slow (each cycle overruns its 50 ms slot but still feeds the watchdog) is caught separately: after `MAX_CONSECUTIVE_OVERRUNS = 3` overruns in a row the firmware cuts the duty and deliberately stops feeding the hardware watchdog, so the chip resets into IDLE. One or two overruns (a status line on UART0, a WiFi interrupt burst) do not reset anything.
 - Panic: `esp-backtrace` prints the panic message and backtrace on UART0, then `custom_halt` (`hal_adapters::motor_off_and_reset`) takes GPIO11/GPIO12 back as plain outputs driven low (motor off), waits `PANIC_FLUSH_MS` (50 ms) so the end of the panic text leaves the UART FIFO, and calls `esp_hal::system::software_reset()`. Without the wait the bench showed the message cut off.
 
 After either reset, GPIO11/GPIO12 return to inputs and the DRV8833 internal pull-downs keep the motor off; the firmware boots again in IDLE with duty 0 and needs a physical START. Init failures before the watchdog is armed park in `halt()` with the motor never enabled (no reset loop).
@@ -161,7 +161,9 @@ The firmware link to the agent is non-blocking (`AgentClient::poll` at the start
 
 The Decision API binds to `DECISION_API_ADDR` (default `127.0.0.1:8080`, loopback only). For the car to reach it over WiFi, set `DECISION_API_ADDR=0.0.0.0:8080`. Authentication is optional (`DECISION_API_TOKEN`, see "WiFi agent"); traffic is plain HTTP, so expose the API only on a trusted LAN.
 
-USB serial bridge (bench, before WiFi): build the firmware with `cargo build --release --features serial-agent` and flash it. The car then prints `S {CarState}` on UART0 every cycle and reads `C {Command}` lines on UART0 RX (GPIO44); human logs stay on the same port. On the PC run the Decision API and `cargo run -p serial-bridge --release -- --port COM4 --api 127.0.0.1:8080` (any free port: set the same one in `DECISION_API_ADDR`). The bridge POSTs each state, writes the reply back, prints the car's log lines as `[car] ...` and every 5 s a `stats:` line (relayed, rejected, HTTP errors, latency). The status line's `agent_rx=ok/bad` counts the commands the car received. Bench result: 20 states/s relayed, ~1 ms mean round trip, `agent_rx` +20/s, `overruns=0`.
+USB serial bridge (bench, before WiFi): build the firmware with `cargo build --release --features serial-agent` and flash it. The car then prints `S {CarState}` on UART0 every cycle and reads `C {Command}` lines on UART0 RX (GPIO44); human logs stay on the same port. On the PC run the Decision API and `cargo run -p serial-bridge --release -- --port COM4 --api 127.0.0.1:8080` (any free port: set the same one in `DECISION_API_ADDR`). If the API runs with `DECISION_API_TOKEN` set, set the same variable in the bridge's environment: the bridge sends it as `Authorization: Bearer <token>` and never prints it (boot shows only `token=set/unset`). The bridge prints the car's log lines as `[car] ...` and every 5 s a `stats:` line (relayed, rejected, HTTP errors, superseded, stale, overlong serial lines dropped, latency). The status line's `agent_rx=ok/bad` counts the commands the car received. Bench result: 20 states/s relayed, ~1 ms mean round trip, `agent_rx` +20/s, `overruns=0`.
+
+The bridge never relays stale work. Within one serial batch only the newest `S` line is POSTed (older ones count as superseded); one HTTP exchange has a single total deadline of 100 ms (`MAX_REPLY_AGE`, connect + write + read), the reply is capped at 4 KiB, `Content-Length` is respected exactly and chunked replies are rejected. After the exchange the port is drained once: if a newer state arrived meanwhile, or the reply is older than 100 ms, it is discarded (counted as stale) and the newer state is relayed instead. A 200 body is written to the car only if it is a valid single-line command JSON fitting the car's 80-byte input line (`LINE_MAX` in `agent_client.rs`, `C ` prefix included) and echoes the sent state's `seq`; anything else counts as rejected. On the car side, `SerialAgent` likewise accepts a speed only as a recent echo (at most `MAX_CMD_AGE` = 3 cycles behind the newest sent state; a STOP is age-exempt but must not be from the future), and a pending STOP command is never overwritten by a speed command drained in the same poll.
 
 Default build: `LocalStubAgent` echoes the state `seq` and returns speed 300/1000 while the line is seen, so Milestones 1 and 2 run without WiFi. Like the Decision API policy it answers speed 0 while the line is lost and adds the STOP flag after 3 consecutive RUNNING snapshots without it (`STUB_LOST_LINE_STOP_AFTER`).
 
@@ -173,8 +175,8 @@ Architecture (`firmware/src/wifi_agent.rs`):
 
 - Core 0 runs the unchanged blocking 50 ms control loop. `WifiAgent::send` stores the newest `CarState` in an `embassy_sync` `Signal` (latest wins, never waits); `WifiAgent::poll` takes the newest `Command` from a second `Signal` (`try_take`). The status line's `agent_rx=ok/err` counts valid commands and failed exchanges or connects.
 - Core 1 runs the `esp-radio` WiFi driver (station mode, power saving off), the `embassy-net` stack (DHCP) and an `esp-rtos` embassy executor with four tasks: link (associate, retry every 5 s after a failed connect, 1 s pause after a disconnect), net (packet pump), http, status.
-- The HTTP task keeps one keep-alive TCP connection to `AGENT_API_ADDR` (Nagle off). For each new state it sends `POST /v1/decide` with `Content-Type: application/json`, `Content-Length` and, when `CAR_TOKEN` is set, `Authorization: Bearer <token>`, then reads the reply. The whole exchange must finish in 40 ms (`REPLY_TIMEOUT`, under one control period); then the command goes to the `Signal`. On any error (timeout, non-200 status such as 401, bad JSON, connection closed) the socket is reset and reopened with a backoff of 10 ms doubling to 2 s (the first retry is quick so a single hiccup fits inside the watchdog's 300 ms hold; repeated failures still back off to seconds): a late reply is never read as the answer to a newer state. The failure cause (connect, timeout, HTTP status such as 401, malformed reply, ...) is logged once per change of cause, reset by the next success, so a misconfigured car does not spam the shared UART. After a reconnect only states taken from then on are sent. Framing (request builder, response parser) is `crates/core/src/http.rs`, host-tested.
-- Startup, before the motor watchdog is armed: heap, then `esp_rtos::start` on core 0 with TIMG1 timer 0 and `FROM_CPU_INTR0`, then `esp_rtos::start_second_core` with `CPU_CTRL`, `FROM_CPU_INTR1` and a 16 KiB stack. Core 0 waits up to 5 s for the radio (`wifi: radio ready on core 1 after N ms`, ~55 ms on the bench), then continues with the normal init. TIMG0 stays the motor watchdog.
+- The HTTP task keeps one keep-alive TCP connection to `AGENT_API_ADDR` (Nagle off). For each new state it sends `POST /v1/decide` with `Content-Type: application/json`, `Content-Length` and, when `CAR_TOKEN` is set, `Authorization: Bearer <token>`, then reads the reply. The whole exchange must finish in 40 ms (`REPLY_TIMEOUT`, under one control period); a reply whose command does not echo the sent state's `seq` is an error (the stream is desynchronized). Then the command goes to the `Signal`, with one exception: a STOP command latches in the HTTP task and speed commands are suppressed until a non-RUNNING state (or a state `MAX_CMD_AGE` cycles newer) shows the STOP was consumed, because the latest-wins `Signal` could otherwise let the next speed overwrite a STOP the control loop has not polled yet. On any error (timeout, non-200 status such as 401, bad JSON, seq mismatch, connection closed) the socket is reset and reopened with a backoff of 10 ms doubling to 2 s (the first retry is quick so a single hiccup fits inside the watchdog's 300 ms hold; repeated failures still back off to seconds): a late reply is never read as the answer to a newer state. The failure cause (connect, timeout, HTTP status such as 401, malformed reply, ...) is logged once per change of cause, reset by the next success, so a misconfigured car does not spam the shared UART. After a reconnect only states taken from then on are sent. Framing (request builder, response parser) is `crates/core/src/http.rs`, host-tested.
+- Startup, before the motor watchdog is armed: heap, then `esp_rtos::start` on core 0 with TIMG1 timer 0 and `FROM_CPU_INTR0`, then `esp_rtos::start_second_core` with `CPU_CTRL`, `FROM_CPU_INTR1` and a 16 KiB stack. Core 0 waits up to 5 s for core 1 to report ready, which it does only after the core-1 tasks are actually spawned (`wifi: radio ready on core 1 after N ms`, ~55 ms on the bench; a failed spawn reports init failure instead), then continues with the normal init. TIMG0 stays the motor watchdog.
 - esp-rtos runs on both cores: its "second core only" mode does not support the WiFi driver. The control loop is therefore the esp-rtos main task of core 0, raised to the top priority (31), so it is never time-sliced and unpinned RTOS threads (the esp-radio timer thread) go to core 1. The WiFi MAC interrupt stays bound to core 0 by esp-radio, so core 0 also runs that short ISR. Bench result in scan mode: `overruns=0`.
 - Logs: one link status line every 5 s (`wifi: link=up ip=... api=up ok=N err=M rtt_ms=last/max`), one line per association change, one line per change of HTTP failure cause, and one-time boot warnings for a WPA2 password under 8 characters or a `CAR_TOKEN` under 16 bytes / too long for the request buffer. UART0 is shared with the control loop, so nothing is printed per request. With `wifi-agent` the control loop's own status line is printed every 5 s instead of every 1 s (`LOG_EVERY_CYCLES` in main.rs): esp-println keeps interrupts off on the printing core for the whole line, core 0 also serves the WiFi MAC interrupt and the esp-rtos timer alarm, and a ~200-char line at 115200 baud holds them for ~18 ms. An exchange in flight at that moment can miss `REPLY_TIMEOUT` when the round trip is above ~20 ms; it is counted in `err`, the socket reconnects after the backoff, and the speed watchdog holds then ramps down the car (fail-safe).
 
@@ -212,9 +214,65 @@ Token: when the Decision API runs with `DECISION_API_TOKEN` set (not blank), `PO
 
 Failure behaviour: WiFi down, no DHCP lease, API unreachable, timeouts, 401 or bad replies all mean no command for that cycle. The core watchdog then holds the last speed for 300 ms, ramps to zero in 500 ms and stops the car (`AgentTimeout`); a physical START is needed after the link comes back. The control loop never waits on the network. If the radio does not come up at boot (`wifi: radio init failed` or `timeout`), the car boots normally and behaves the same way.
 
+## Driving policy
+
+Rule-based, in `decision-api/src/policy.rs`, evaluated per snapshot at
+20 Hz. Parameters (`PolicyParams`, defaults in parentheses):
+`fast_speed` (800), `slow_speed` (400), `center_band` (250),
+`lost_line_stop_after` (3) and `derivative_gain` (100). The LLM strategist
+may retune all but `lost_line_stop_after`, inside the safety clamps below.
+
+Commanded speed while the line is seen is continuous in the line position
+(no fast/slow jump at the band edge):
+
+```text
+base(position) = fast_speed                                  |position| <= center_band
+               = fast_speed - (fast_speed - slow_speed)
+                   * (|position| - center_band) / (1000 - center_band)
+                                                             otherwise
+penalty        = derivative_gain * outward_rate / 1000
+speed          = max(slow_speed, base(position) - penalty)
+```
+
+`outward_rate` is how fast `|line_position|` grew since the previous
+accepted RUNNING snapshot of the same car, in position units per second,
+over the car-uptime gap between the snapshots (dropped snapshots make a
+longer, averaged gap; gaps are floored at 25 ms and history older than
+250 ms, a line-lost episode, a non-RUNNING snapshot or a reboot resets it).
+Only outward motion is penalized: returning toward the center, or crossing
+it without `|position|` growing, costs nothing. It is a magnitude
+derivative, so `-100 -> +500` counts as moving out by 400 while
+`-500 -> +500` counts as no outward motion. Retries never advance the
+history and are answered with the same command.
+
+Defaults reproduce the old character at the ends (800 centered and
+throughout the band, 400 at `|position| = 1000`) and interpolate between:
+625 commands 600, 900 commands 453, and 1 unit past the band edge costs
+1 speed unit instead of dropping straight to 400. The derivative term
+brakes earlier when the line is leaving fast: 250 -> 500 in one 50 ms
+cycle is 5000 units/s, a 500 penalty floored at `slow_speed`; a gentle
+1000 units/s drift costs exactly the gain, 100. Line lost is unchanged:
+speed 0, plus the STOP flag after `lost_line_stop_after` consecutive
+RUNNING snapshots without the line. The command never exceeds
+`fast_speed`, and while the line is seen it never drops below `slow_speed`.
+
+Safety clamps (`PolicyParams::clamped`, applied to every strategist
+proposal): speeds 0..=900 with `slow_speed <= fast_speed`, `center_band`
+50..=600, `lost_line_stop_after` 1..=10, `derivative_gain` 0..=300
+(0 disables the derivative term).
+
+Tuning from session logs (below): if the car leaves the line in fast
+curves, raise `derivative_gain` or lower `fast_speed`; if commands sag on
+sensor noise while the line is roughly steady, lower the gain; if it
+crawls mid-curve, raise `slow_speed` or widen `center_band`. Known limits:
+single-sample derivative (no smoothing, so noisy position steps show up as
+small penalties), no active line-loss recovery beyond slowing to the STOP
+threshold, and no steering model: this is still a speed-only policy for a
+car that follows the line mechanically.
+
 ## LLM strategist (OpenRouter)
 
-Optional, off by default. The rule-based policy reads its parameters (`PolicyParams`: `fast_speed`, `slow_speed`, `center_band`, `lost_line_stop_after`; defaults 800, 400, 250, 3) from shared state. When `OPENROUTER_API_KEY` is set and not blank, `decision-api` also starts a strategist task (`decision-api/src/strategist.rs`) that every 5 s (`STRATEGY_PERIOD`) takes the telemetry window (decisions, RUNNING snapshots, RUNNING snapshots without the line, STOP commands sent, mean `|line_position|` over RUNNING snapshots with the line, mean speed reported by the car over RUNNING snapshots) and POSTs it, with the current parameters, to `{OPENROUTER_BASE_URL}/chat/completions`. The model must answer only `{"fast_speed":int,"slow_speed":int,"center_band":int}`; the first `{...}` in the answer is parsed, so prose or code fences around it are tolerated.
+Optional, off by default. The rule-based policy reads its parameters (`PolicyParams`: `fast_speed`, `slow_speed`, `center_band`, `lost_line_stop_after`, `derivative_gain`; defaults 800, 400, 250, 3, 100) from shared state. When `OPENROUTER_API_KEY` is set and not blank, `decision-api` also starts a strategist task (`decision-api/src/strategist.rs`) that every 5 s (`STRATEGY_PERIOD`) takes the telemetry window (decisions, RUNNING snapshots, RUNNING snapshots without the line, STOP commands sent, mean `|line_position|` over RUNNING snapshots with the line, mean speed reported by the car over RUNNING snapshots) and POSTs it, with the current parameters, to `{OPENROUTER_BASE_URL}/chat/completions`. The model must answer only `{"fast_speed":int,"slow_speed":int,"center_band":int,"derivative_gain":int}`; the first `{...}` in the answer is parsed, so prose or code fences around it are tolerated, and an answer without `derivative_gain` keeps the current gain.
 
 The LLM is never on the 20 Hz path: each `/v1/decide` request copies the current parameters and answers locally; a slow or failing LLM only delays the next tuning.
 
@@ -226,7 +284,7 @@ The LLM is never on the 20 Hz path: each `/v1/decide` request copies the current
 
 See `decision-api/.env.example`; the real `.env` is untracked.
 
-Safety limits (`PolicyParams::clamped`, applied to every proposal): speeds 0..=900 (`SPEED_LIMIT_MAX` = `FAST_SPEED` + 100, so the model can never drive at full throttle) with `slow_speed <= fast_speed` (a too-high `slow_speed` is lowered, never `fast_speed` raised), `center_band` 50..=600, `lost_line_stop_after` 1..=10. The model cannot change `lost_line_stop_after` nor the calibration and STOP rules; an untracked car (64-client table full) still gets STOP on its first RUNNING snapshot without the line.
+Safety limits (`PolicyParams::clamped`, applied to every proposal): speeds 0..=900 (`SPEED_LIMIT_MAX` = `FAST_SPEED` + 100, so the model can never drive at full throttle) with `slow_speed <= fast_speed` (a too-high `slow_speed` is lowered, never `fast_speed` raised), `center_band` 50..=600, `lost_line_stop_after` 1..=10, `derivative_gain` 0..=300. The model cannot change `lost_line_stop_after` nor the calibration and STOP rules; an untracked car (64-client table full) still gets STOP on its first RUNNING snapshot without the line.
 
 Failure behaviour: an HTTP error, a non-2xx status, a timeout (10 s, `REQUEST_TIMEOUT`), a body that is not JSON, an answer without a JSON object or with missing fields logs one warning and keeps the previous parameters. A window without RUNNING snapshots makes no request (debug log). Each update logs one info line with the old and new parameters.
 
@@ -242,7 +300,9 @@ changes nothing. Each record (`log_version: 1`) carries the arrival time
 for tuning (`car_id`, `seq`, `uptime_ms`, `state`, `stop_reason`,
 `watchdog`, `calibrated`, `line_position`, `sensors`, `sensor_count`,
 reported `speed`, `last_cmd_seq`, `battery_mv`, `lost_streak`), the command
-answered and the policy parameters in force. The car token and the
+answered and the policy parameters in force (including `derivative_gain`;
+logs written before that field existed still replay, with the default gain
+assumed). The car token and the
 `Authorization` header are never recorded. Treat the file as bench data:
 it contains raw sensor readings and timings, so do not commit it (the
 repository security rules ban raw sensor dumps in git) and delete or
@@ -268,18 +328,18 @@ Per car it prints duration, running and line-lost snapshots and episodes,
 the commanded-speed distribution and mean, STOP commands and stop reasons,
 and snapshot-gap statistics (min/mean/max, gaps over 100 ms = two control
 cycles). Malformed lines are counted and reported by line number, never
-fatal. Use it to tune the policy band and speeds, the lost-line STOP
-threshold and the watchdog timing on recorded runs instead of feel.
+fatal. Use it to tune the policy band, speeds and derivative gain, the lost-line
+STOP threshold and the watchdog timing on recorded runs instead of feel.
 
 
 ## Hardware self-tests
 
-`firmware/examples/` holds self-checking test firmwares for the ESP32-S3. Each one prints `TEST <name> START`, one `PASS`/`FAIL`/`INFO`/`SKIP` line per check and `TEST <name> DONE` on UART0. Run them with `firmware/hwtest.ps1` (PowerShell, board on COM4, nothing else using the port): `.\hwtest.ps1 -All` builds, flashes, resets via RTS, captures and judges every test, then flashes the main firmware back; `.\hwtest.ps1 -Name hw_pwm` runs one. Logs go to `firmware/target/hwtests/`. A test passes only with `DONE`, at least one `PASS` and no `FAIL`.
+`firmware/examples/` holds self-checking test firmwares for the ESP32-S3. Each one prints `TEST <name> START`, one `PASS`/`FAIL`/`INFO`/`SKIP` line per check and `TEST <name> DONE` on UART0. Run them with `firmware/hwtest.ps1` (PowerShell, board on COM4, nothing else using the port): `.\hwtest.ps1 -All` builds, flashes, resets via RTS, captures and judges every test, then flashes the main firmware back; `.\hwtest.ps1 -Name hw_pwm` runs one. Logs go to `firmware/target/hwtests/`. A test passes only with `DONE`, at least one `PASS` and no `FAIL` and no `SKIP` (a skipped check was not verified; e.g. `hw_watchdog` prints `SKIP` when the reset timing could not be measured). The script exits 0 only if everything requested passed (and the main firmware was confirmed back for `-All`/`-Main`), 1 on `FAIL`/`SKIP`/`NOT_RUN`, 2 on usage errors.
 
 | Example | Checks | Wiring |
 |---|---|---|
 | `hw_watchdog` | TIMG0 MWDT armed like `main.rs` resets the chip when not fed (reset reason and 170..500 ms delay incl. boot) | none |
-| `hw_panic` | a panic goes through `custom_halt` and reboots by software reset | none |
+| `hw_panic` | a panic goes through `custom_halt` and reboots by software reset (at duty 0: proves the reset path, not cutting a spinning motor; raising the duty needs a wheels-off-ground, current-limited bench setup verified on hardware) | none |
 | `hw_pwm` | LEDC PWM through `LedcMotor` read back on the GPIO11 pad at 0/25/50/75/99.9 % (+/- 5 pp), GPIO12 low, watchdog armed | none; wheels off the ground if a motor is wired |
 | `hw_inputs` | GPIO13 pull-up level; 10 s window recording debounced presses (PASS only if pressed and released, otherwise SKIP) | button on GPIO13, a person pressing it |
 | `hw_adc_timing` | ADC1 range on GPIO4/5/6, read time, 100 cycles of the real loop work (status line included) without overruns, duty 0 | none |

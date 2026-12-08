@@ -7,7 +7,9 @@
 //! - Strapping pins GPIO0/3/45/46: not used.
 //! - USB D-/D+ GPIO19/20: not used.
 //! - Flash / PSRAM GPIO26-37: not used.
-//! - UART0 GPIO43/44 (CP210x bridge, logs + flashing): not used.
+//! - UART0 GPIO43/44 (CP210x bridge, logs + flashing): not wired to
+//!   anything; GPIO44 is only taken as UART0 RX by the `serial-agent`
+//!   feature to receive bridge commands over the CP210x link.
 //! - JTAG GPIO39-42: not used.
 //! - GPIO8 (SDA) / GPIO9 (SCL): reserved for the SSD1306 OLED (DISPLAY.md).
 //! - IR sensors on ADC1 (GPIO1-10) only: ADC2 cannot be read while WiFi runs.
@@ -50,6 +52,18 @@ pub const BATTERY_SENSE_GPIO: u8 = 7;
 /// garbage and could trigger a false brownout stop.
 pub const BATTERY_SENSE_FITTED: bool = false;
 
+// There is no ADC battery adapter yet: `main.rs` always uses `NoBattery`,
+// so flipping the constant above would silently change nothing while the
+// docs claimed brownout protection. Refuse to compile until the adapter
+// exists and this guard is removed with it.
+const _: () = if BATTERY_SENSE_FITTED {
+    panic!(
+        "BATTERY_SENSE_FITTED=true but no ADC battery adapter exists yet \
+         (firmware uses NoBattery): implement the adapter, wire it in \
+         main.rs, then remove this guard"
+    )
+};
+
 /// I2C SDA for the future SSD1306 OLED (reserved, unused in v0).
 pub const OLED_SDA_GPIO: u8 = 8;
 
@@ -58,6 +72,12 @@ pub const OLED_SCL_GPIO: u8 = 9;
 
 /// Onboard WS2812 RGB status LED (reserved, unused in v0).
 pub const STATUS_LED_GPIO: u8 = 48;
+
+/// Spare analog input (ADC1_CH9), reserved in pins.md and kept free here:
+/// the constant exists so the compile-time checks below cover it and a
+/// future assignment cannot silently take the pin.
+#[allow(dead_code)] // reservation only; no peripheral is taken for it yet
+pub const SPARE_ADC_GPIO: u8 = 10;
 
 /// UART0 RX (U0RXD, wired to the CP210x TX). Only used by the
 /// `serial-agent` feature to receive `C {json}` command lines from the PC
@@ -149,10 +169,12 @@ impl BoardPins {
 // Compile-time pin checks. A bad pin assignment fails the build, not the bench.
 // ---------------------------------------------------------------------------
 
-/// Number of pins the application uses or reserves: 7 fixed pins plus the IR set.
-const USED_PIN_COUNT: usize = 7 + IR_SENSOR_COUNT;
+/// Number of pins the application uses or reserves: 8 fixed pins plus the IR set.
+const USED_PIN_COUNT: usize = 8 + IR_SENSOR_COUNT;
 
 /// Every pin the application uses or reserves, in one flat list.
+/// `UART0_RX_GPIO` is deliberately absent: it is an avoided pin (see
+/// `is_avoided`) that only the `serial-agent` feature takes as UART0 RX.
 const USED_PINS: [u8; USED_PIN_COUNT] = {
     let mut out = [0u8; USED_PIN_COUNT];
     out[0] = MOTOR_PWM_GPIO;
@@ -162,9 +184,10 @@ const USED_PINS: [u8; USED_PIN_COUNT] = {
     out[4] = OLED_SDA_GPIO;
     out[5] = OLED_SCL_GPIO;
     out[6] = STATUS_LED_GPIO;
+    out[7] = SPARE_ADC_GPIO;
     let mut i = 0;
     while i < IR_SENSOR_COUNT {
-        out[7 + i] = IR_GPIOS[i];
+        out[8 + i] = IR_GPIOS[i];
         i += 1;
     }
     out
@@ -246,3 +269,20 @@ const _: () = assert!(
     IR_SENSOR_COUNT <= circuit_race_core::line::MAX_SENSORS,
     "IR_SENSOR_COUNT exceeds circuit_race_core::line::MAX_SENSORS"
 );
+// The spare analog input stays on ADC1 like every other analog pin.
+const _: () = assert!(
+    all_adc1(&[SPARE_ADC_GPIO]),
+    "spare ADC pin is not on ADC1 (GPIO1..=10)"
+);
+
+// The constants above must match the hardcoded esp-hal peripheral types in
+// `BoardPins` (GPIO11, GPIO12, ...): editing a constant without changing
+// the type (or vice versa) fails here instead of miswiring the car.
+const _: () = assert!(MOTOR_PWM_GPIO == 11, "MOTOR_PWM_GPIO != GPIO11 type");
+const _: () = assert!(MOTOR_DIR_GPIO == 12, "MOTOR_DIR_GPIO != GPIO12 type");
+const _: () = assert!(BUTTON_GPIO == 13, "BUTTON_GPIO != GPIO13 type");
+const _: () = assert!(
+    IR_SENSOR_COUNT == 3 && IR_GPIOS[0] == 4 && IR_GPIOS[1] == 5 && IR_GPIOS[2] == 6,
+    "IR_GPIOS != GPIO4/GPIO5/GPIO6 types"
+);
+const _: () = assert!(UART0_RX_GPIO == 44, "UART0_RX_GPIO != GPIO44 type");

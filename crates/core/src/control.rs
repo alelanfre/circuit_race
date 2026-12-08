@@ -29,7 +29,9 @@
 //! - a STOP flag from the current session is honored even if its seq is a
 //!   duplicate or out of order (stopping is always the safe side);
 //! - a speed is used only if its seq is strictly newer than the last accepted
-//!   one, otherwise the cycle counts as missed for the watchdog.
+//!   one and at most [`MAX_CMD_AGE`] cycles old, otherwise the cycle counts
+//!   as missed for the watchdog. A STOP flag is exempt from the age bound:
+//!   stopping is always the safe side.
 
 use crate::input_map::{InputEvent, InputMapper, DEBOUNCE_MS};
 use crate::line::{line_position, Calibration, MAX_SENSORS};
@@ -52,6 +54,15 @@ pub const BROWNOUT_MV: u16 = 3300;
 /// from the last accepted seq is within this range is "newer"; anything
 /// further is treated as old (RFC 1982 serial-number comparison).
 const SEQ_HALF_RANGE: u32 = u32::MAX / 2;
+
+/// Oldest speed command (in control cycles) still accepted as fresh: the
+/// age is `current seq - command seq`, so the normal reply to the previous
+/// cycle's snapshot has age 1. 3 allows two extra cycles (100 ms) of
+/// network/agent latency on top of that, while a reply stream lagging
+/// further behind (each answer newer than the last, but describing a line
+/// position from long ago) counts as missed and the watchdog holds, ramps
+/// and stops instead of being kept fresh forever by stale speeds.
+pub const MAX_CMD_AGE: u32 = 3;
 
 /// Tunables for [`Controller`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,6 +201,18 @@ impl Controller {
         // as a brownout stop is still a STOP press, never a START.
         let was_running = self.sm.state() == RunState::Running;
 
+        // 0. Calibrate while IDLE, before the button is judged: a START
+        // completing in the very cycle whose sample completes the sweep
+        // then passes the calibration gate below, instead of being refused
+        // while this same cycle's output already reports calibrated. The
+        // sample is still a pre-START sweep sample (the car was IDLE when
+        // it was taken). Observing again after the transitions below is
+        // harmless (min/max of the same sample) and keeps the sample of a
+        // calibration-reset cycle, which lands back in IDLE.
+        if self.sm.state() == RunState::Idle {
+            self.calibration.observe(inputs.raw_sensors);
+        }
+
         // 1. Brownout: immediate cut, highest priority.
         if let Some(mv) = inputs.battery_mv {
             if mv < self.cfg.brownout_mv && self.sm.state() == RunState::Running {
@@ -217,7 +240,12 @@ impl Controller {
         // stopped at once by the agent). Sweep the sensors before START.
         let mut refused = None;
         if event == Some(InputEvent::Start) {
-            refused = if !self.calibration.is_valid() {
+            // The raw slice must cover exactly the fitted array: a short
+            // slice would remap the remaining sensors onto the wrong
+            // positions, a long one does not match the calibration either.
+            refused = if !self.calibration.is_valid()
+                || inputs.raw_sensors.len() != self.calibration.sensor_count()
+            {
                 Some(RefusalReason::CalibrationInvalid)
             } else if low_battery {
                 Some(RefusalReason::BatteryLow)
@@ -262,7 +290,13 @@ impl Controller {
                 self.wd.cut();
                 self.sm.handle(StateEvent::Stop(StopReason::AgentStop));
             } else {
-                let fresh = current.filter(|c| self.is_newer(c.seq));
+                // Age bound (STOP above is exempt): `self.seq` is the
+                // snapshot being built, so a reply to the previous one has
+                // age 1. Older replies count as missed even when newer
+                // than the last accepted one (a constant-lag trickle).
+                let fresh = current.filter(|c| {
+                    self.is_newer(c.seq) && self.seq.wrapping_sub(c.seq) <= MAX_CMD_AGE
+                });
                 if let Some(c) = fresh {
                     self.last_cmd_seq = c.seq;
                     self.has_cmd = true;
@@ -298,7 +332,11 @@ impl Controller {
         // a position computed from a partly calibrated array means nothing.
         let mut sensors = [0u16; MAX_SENSORS];
         let n = self.calibration.normalize(inputs.raw_sensors, &mut sensors);
-        let calibrated = self.calibration.is_valid();
+        // A raw slice that does not cover exactly the fitted array cannot
+        // be located on it: report uncalibrated (no sensors, no line)
+        // rather than a position remapped from the wrong sensors.
+        let calibrated = self.calibration.is_valid()
+            && inputs.raw_sensors.len() == self.calibration.sensor_count();
         let line = if calibrated {
             line_position(&sensors[..n])
         } else {
@@ -450,6 +488,87 @@ mod tests {
         assert_eq!(out.state, RunState::Idle);
         // Reported once per press, not on every following cycle.
         assert_eq!(c.step(&inputs(300, false, None)).refused, None);
+    }
+
+    #[test]
+    fn start_refused_with_zero_sensors() {
+        // Regression: sensor_count = 0 used to be vacuously "calibrated",
+        // so a sensorless car passed the START gate and drove blind.
+        let mut c = Controller::new(test_cfg(DUTY_MAX, 0));
+        let step = |c: &mut Controller, now_ms: u64, button_low: bool| {
+            c.step(&ControlInputs {
+                now_ms,
+                button_low,
+                raw_sensors: &[],
+                battery_mv: Some(3900),
+                command: None,
+            })
+        };
+        step(&mut c, 0, false);
+        step(&mut c, 50, false);
+        step(&mut c, 100, true);
+        step(&mut c, 150, true);
+        step(&mut c, 200, false);
+        let out = step(&mut c, 250, false);
+        assert_eq!(out.event, None);
+        assert_eq!(out.refused, Some(RefusalReason::CalibrationInvalid));
+        assert_eq!(out.state, RunState::Idle);
+        assert!(!out.car_state.calibrated);
+        assert_eq!(out.car_state.sensor_count, 0);
+        assert_eq!(out.car_state.line_position, None);
+    }
+
+    #[test]
+    fn short_raw_slice_while_running_reports_uncalibrated_no_line() {
+        // Regression: a raw slice shorter than the fitted array used to be
+        // located as if those were all the sensors (positions remapped).
+        let mut c = calibrated(test_cfg(DUTY_MAX, 5));
+        let step = |c: &mut Controller, now_ms: u64, button_low: bool, raw: &[u16]| {
+            c.step(&ControlInputs {
+                now_ms,
+                button_low,
+                raw_sensors: raw,
+                battery_mv: Some(3900),
+                command: None,
+            })
+        };
+        step(&mut c, 0, false, &[0; 5]);
+        step(&mut c, 50, false, &[0; 5]);
+        step(&mut c, 100, true, &[0; 5]);
+        step(&mut c, 150, true, &[0; 5]);
+        step(&mut c, 200, false, &[0; 5]);
+        let out = step(&mut c, 250, false, &[0; 5]);
+        assert_eq!(out.state, RunState::Running);
+        // 3 readings for a 5-sensor array, the leftmost at full scale.
+        let out = step(&mut c, 300, false, &[1000, 0, 0]);
+        assert!(!out.car_state.calibrated);
+        assert_eq!(out.car_state.line_position, None);
+        assert_eq!(out.car_state.sensors, [0; MAX_SENSORS]);
+        // A longer slice does not match the array either.
+        let out = step(&mut c, 350, false, &[0, 0, 1000, 0, 0, 0]);
+        assert!(!out.car_state.calibrated);
+        assert_eq!(out.car_state.line_position, None);
+    }
+
+    #[test]
+    fn start_completing_calibration_in_the_same_cycle_is_accepted() {
+        // The sweep sample that completes the calibration arrives in the
+        // very cycle the START press completes: the gate must see it
+        // (observe before judging the button while IDLE), not refuse the
+        // START while reporting calibrated = true for the same cycle.
+        let mut c = Controller::new(test_cfg(DUTY_MAX, 3));
+        c.step(&inputs(0, false, None));
+        c.step(&inputs(50, false, None));
+        c.step(&inputs(100, true, None));
+        c.step(&inputs(150, true, None));
+        c.step(&inputs(200, false, None));
+        let mut i = inputs(250, false, None);
+        i.raw_sensors = &[1000, 1000, 1000];
+        let out = c.step(&i);
+        assert_eq!(out.event, Some(InputEvent::Start));
+        assert_eq!(out.refused, None);
+        assert_eq!(out.state, RunState::Running);
+        assert!(out.car_state.calibrated);
     }
 
     #[test]
@@ -1016,6 +1135,92 @@ mod tests {
         let out = s.step_cmd(false, GOOD_MV, cmd(11, 900));
         assert_eq!(out.watchdog, WatchdogStatus::Holding { missed: 2 });
         assert_eq!(out.speed, 600);
+    }
+
+    #[test]
+    fn constant_lag_trickle_counts_as_missed_and_times_out() {
+        // Regression: replies arriving with a constant 10-cycle lag are
+        // each newer than the last accepted one, so without an age bound
+        // they kept the watchdog fresh forever on 500 ms-old speeds.
+        assert_eq!(MAX_CMD_AGE, 3);
+        let mut s = Sim::running();
+        assert_eq!(s.step(false, GOOD_MV, Some(600)).speed, 600);
+        // Silence while the lagged queue builds up: hold, then ramp.
+        for _ in 0..9 {
+            s.step(false, GOOD_MV, None);
+        }
+        // Now a reply every cycle, always 10 cycles old, asking full speed.
+        let mut last = None;
+        for _ in 0..20 {
+            let current = s.last_car_seq + 1;
+            let out = s.step_cmd(false, GOOD_MV, cmd(current - 10, 1000));
+            assert_ne!(out.watchdog, WatchdogStatus::Fresh);
+            assert!(out.speed < 600, "stale speed applied: {}", out.speed);
+            let stopped = out.state == RunState::Stopped;
+            last = Some(out);
+            if stopped {
+                break;
+            }
+        }
+        let last = last.unwrap();
+        assert_eq!(last.state, RunState::Stopped);
+        assert_eq!(last.stop_reason, Some(StopReason::AgentTimeout));
+        assert_eq!(last.duty, 0);
+    }
+
+    #[test]
+    fn very_old_reply_after_ramp_does_not_resurrect() {
+        let mut s = Sim::running();
+        s.step(false, GOOD_MV, Some(600));
+        // 14 missed cycles: deep in the ramp (600 -> 120).
+        let mut out = None;
+        for _ in 0..14 {
+            out = Some(s.step(false, GOOD_MV, None));
+        }
+        assert_eq!(out.unwrap().speed, 120);
+        // A reply to snapshot 6 arrives at cycle 21: age 15, newer than
+        // the last accepted (5) but far too old to drive on.
+        let out = s.step_cmd(false, GOOD_MV, cmd(6, 1000));
+        assert_eq!(out.state, RunState::Running);
+        assert_eq!(out.speed, 60, "ramp continues, no resurrection");
+        let out = s.step(false, GOOD_MV, None);
+        assert_eq!(out.state, RunState::Stopped);
+        assert_eq!(out.stop_reason, Some(StopReason::AgentTimeout));
+    }
+
+    #[test]
+    fn reply_within_age_bound_is_accepted_beyond_it_is_missed() {
+        // Age exactly MAX_CMD_AGE (reply to snapshot 6 at cycle 9).
+        let mut s = Sim::running();
+        s.step(false, GOOD_MV, Some(600));
+        s.step(false, GOOD_MV, None);
+        s.step(false, GOOD_MV, None);
+        let out = s.step_cmd(false, GOOD_MV, cmd(6, 700));
+        assert_eq!((out.speed, out.watchdog), (700, WatchdogStatus::Fresh));
+        // Age MAX_CMD_AGE + 1 (same reply one cycle later) counts as missed.
+        let mut s = Sim::running();
+        s.step(false, GOOD_MV, Some(600));
+        for _ in 0..3 {
+            s.step(false, GOOD_MV, None);
+        }
+        let out = s.step_cmd(false, GOOD_MV, cmd(6, 700));
+        assert_eq!(out.speed, 600);
+        assert_eq!(out.watchdog, WatchdogStatus::Holding { missed: 4 });
+    }
+
+    #[test]
+    fn old_stop_in_session_is_still_honored() {
+        // STOP is exempt from the age bound: an old STOP from this session
+        // stops the car even deep in the watchdog ramp.
+        let mut s = Sim::running();
+        let start = s.c.start_seq;
+        s.step(false, GOOD_MV, Some(600));
+        for _ in 0..8 {
+            s.step(false, GOOD_MV, None);
+        }
+        let out = s.step_cmd(false, GOOD_MV, stop_cmd(start));
+        assert_eq!((out.state, out.duty), (RunState::Stopped, 0));
+        assert_eq!(out.stop_reason, Some(StopReason::AgentStop));
     }
 
     #[test]

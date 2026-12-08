@@ -10,10 +10,12 @@ repository.workspace = true
 # Serial port access (crates.io, MPL-2.0). Default features off: no libudev
 # system library needed on Linux CI; USB enumeration is not used.
 serialport = { version = "4.10", default-features = false }
+# The shared protocol types, so a reply body is validated as the same
+# Command the car decodes (plus serde_json's trailing-data rejection).
+circuit-race-core = { path = "../../crates/core", features = ["std"] }
+serde_json = "1"
 
 [dev-dependencies]
-circuit-race-core = { path = "../../crates/core", features = ["std"] }
 decision-api = { path = "../../decision-api" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
 axum = "0.8"
-serde_json = "1"

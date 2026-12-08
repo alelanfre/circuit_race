@@ -32,9 +32,10 @@
 use core::net::SocketAddrV4;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
+use circuit_race_core::control::MAX_CMD_AGE;
 use circuit_race_core::http::{parse_response, write_decide_request, HttpError};
 use circuit_race_core::protocol::{
-    decode_command, encode_state, CarState, Command, MAX_STATE_JSON_LEN,
+    decode_command, encode_state, CarState, Command, RunState, MAX_STATE_JSON_LEN,
 };
 use embassy_executor::Spawner;
 use embassy_net::tcp::TcpSocket;
@@ -257,11 +258,21 @@ fn core1_main(radio: esp_hal::peripherals::WIFI<'static>) {
     if let Err(e) = controller.set_power_saving(PowerSaveMode::None) {
         println!("wifi: power saving off failed: {:?}", e);
     }
-    RADIO.store(RADIO_READY, Ordering::Release);
 
     static EXECUTOR: StaticCell<esp_rtos::embassy::Executor> = StaticCell::new();
     let executor = EXECUTOR.init(esp_rtos::embassy::Executor::new());
-    executor.run(move |spawner| spawn_tasks(spawner, controller));
+    executor.run(move |spawner| {
+        // Publish readiness only after the tasks are actually spawned:
+        // core 0 stops waiting on RADIO_READY and starts the control
+        // loop, so reporting ready before the spawns could arm the motor
+        // watchdog while no link/http task exists yet (or ever will, if a
+        // spawn fails).
+        let spawned = spawn_tasks(spawner, controller);
+        RADIO.store(
+            if spawned { RADIO_READY } else { RADIO_FAILED },
+            Ordering::Release,
+        );
+    });
 }
 
 /// Station configuration from the build-time settings; `None` if a value
@@ -278,14 +289,15 @@ fn station_config(ssid: &'static str) -> Option<StationConfig> {
     )
 }
 
-/// Spawn the core-1 tasks for the selected mode.
-fn spawn_tasks(spawner: Spawner, controller: WifiController<'static>) {
+/// Spawn the core-1 tasks for the selected mode. Returns `true` if every
+/// task that should run was spawned (a missing `AGENT_API_ADDR` spawns no
+/// http task by configuration, not by failure, and still counts).
+fn spawn_tasks(spawner: Spawner, controller: WifiController<'static>) -> bool {
     let Some(ssid) = WIFI_SSID else {
         println!(
             "wifi: WIFI_SSID not set at build time: scan-only mode, no agent (car stays stopped)"
         );
-        spawn_or_log(spawner.spawn_token(scan_task(controller)), "scan");
-        return;
+        return spawn_or_log(spawner.spawn_token(scan_task(controller)), "scan");
     };
     let api = AGENT_API_ADDR.and_then(|a| a.parse::<SocketAddrV4>().ok());
     println!(
@@ -306,15 +318,17 @@ fn spawn_tasks(spawner: Spawner, controller: WifiController<'static>) {
         seed,
     );
 
-    spawn_or_log(spawner.spawn_token(link_task(controller)), "link");
-    spawn_or_log(spawner.spawn_token(net_task(runner)), "net");
-    spawn_or_log(spawner.spawn_token(status_task(stack)), "status");
+    let mut spawned = true;
+    spawned &= spawn_or_log(spawner.spawn_token(link_task(controller)), "link");
+    spawned &= spawn_or_log(spawner.spawn_token(net_task(runner)), "net");
+    spawned &= spawn_or_log(spawner.spawn_token(status_task(stack)), "status");
     match api {
-        Some(api) => spawn_or_log(spawner.spawn_token(http_task(stack, api)), "http"),
+        Some(api) => spawned &= spawn_or_log(spawner.spawn_token(http_task(stack, api)), "http"),
         None => {
             println!("wifi: AGENT_API_ADDR missing or not ip:port: no agent (car stays stopped)")
         }
     }
+    spawned
 }
 
 /// One-time boot warnings for build-time settings that would otherwise fail
@@ -370,9 +384,14 @@ impl SpawnExt for Spawner {
     }
 }
 
-fn spawn_or_log(result: Result<(), embassy_executor::SpawnError>, name: &str) {
-    if let Err(e) = result {
-        println!("wifi: cannot spawn {} task: {:?}", name, e);
+/// Spawn one task; log and return `false` on failure.
+fn spawn_or_log(result: Result<(), embassy_executor::SpawnError>, name: &str) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(e) => {
+            println!("wifi: cannot spawn {} task: {:?}", name, e);
+            false
+        }
     }
 }
 
@@ -482,6 +501,10 @@ enum ExchangeError {
     UnsupportedReply,
     /// The reply body is not a valid command.
     BadCommand,
+    /// The command does not echo the sent state's `seq`: the reply stream
+    /// is desynchronized (e.g. a late answer to an earlier state), so the
+    /// connection is dropped like on any other exchange error.
+    SeqMismatch,
     /// The reply does not fit [`REPLY_BYTES`].
     ReplyTooLarge,
 }
@@ -534,6 +557,9 @@ fn log_failure(last: &mut Option<Failure>, failure: Failure) {
         Failure::Exchange(ExchangeError::BadCommand) => {
             println!("wifi: reply body is not a valid command")
         }
+        Failure::Exchange(ExchangeError::SeqMismatch) => {
+            println!("wifi: reply does not echo the state seq")
+        }
         Failure::Exchange(ExchangeError::ReplyTooLarge) => {
             println!("wifi: reply does not fit the {}-byte buffer", REPLY_BYTES)
         }
@@ -551,6 +577,18 @@ async fn http_task(stack: Stack<'static>, api: SocketAddrV4) {
     let host = AGENT_API_ADDR.unwrap_or_default();
     let mut backoff_ms = BACKOFF_MIN_MS;
     let mut last_failure: Option<Failure> = None;
+    // STOP latch. `CMD` is a latest-wins Signal: a STOP signaled during
+    // one cycle could be overwritten by the next exchange's speed command
+    // before the control loop's next poll takes it, and the STOP would be
+    // lost. The latch therefore lives here, where commands are produced
+    // (poll-side it would be too late: the overwrite already happened).
+    // While latched, speed commands are suppressed, not signaled. It
+    // clears when a non-RUNNING state shows the STOP took effect, or when
+    // the state seq has moved `MAX_CMD_AGE` cycles past the STOP's
+    // snapshot: by then the control loop has certainly polled the STOP,
+    // and clearing also covers a Stopped snapshot coalesced away in the
+    // STATE Signal during a reconnect, which must not block a restart.
+    let mut stop_latch: Option<Command> = None;
 
     loop {
         stack.wait_config_up().await;
@@ -568,6 +606,14 @@ async fn http_task(stack: Stack<'static>, api: SocketAddrV4) {
             STATE.reset();
             loop {
                 let state = STATE.wait().await;
+                if state.state != RunState::Running
+                    || stop_latch.is_some_and(|stop| {
+                        let distance = state.seq.wrapping_sub(stop.seq);
+                        (MAX_CMD_AGE..=u32::MAX / 2).contains(&distance)
+                    })
+                {
+                    stop_latch = None;
+                }
                 let t0 = Instant::now();
                 let result = with_timeout(
                     REPLY_TIMEOUT,
@@ -576,7 +622,14 @@ async fn http_task(stack: Stack<'static>, api: SocketAddrV4) {
                 .await;
                 match result {
                     Ok(Ok((cmd, close))) => {
-                        CMD.signal(cmd);
+                        if cmd.is_stop() {
+                            stop_latch = Some(cmd);
+                            CMD.signal(cmd);
+                        } else if stop_latch.is_none() {
+                            CMD.signal(cmd);
+                        }
+                        // Else: speed suppressed by the STOP latch (the
+                        // exchange itself succeeded and still counts).
                         RX_OK.fetch_add(1, Ordering::Relaxed);
                         let rtt = u32::try_from(t0.elapsed().as_micros()).unwrap_or(u32::MAX);
                         RTT_LAST_US.store(rtt, Ordering::Relaxed);
@@ -658,6 +711,9 @@ async fn exchange(
             Ok(Some(r)) if r.status == 200 => {
                 let cmd = decode_command(r.body(&reply[..filled]))
                     .map_err(|_| ExchangeError::BadCommand)?;
+                if cmd.seq != state.seq {
+                    return Err(ExchangeError::SeqMismatch);
+                }
                 return Ok((cmd, r.close));
             }
             Ok(Some(r)) => return Err(ExchangeError::HttpStatus(r.status)),

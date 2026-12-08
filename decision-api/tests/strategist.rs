@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use decision_api::policy::PolicyParams;
-use decision_api::strategist::{self, Outcome, StrategistConfig, StrategistError};
+use decision_api::strategist::{self, Outcome, StrategistConfig, StrategistError, WindowBuffer};
 use decision_api::telemetry::TelemetryWindow;
 use decision_api::SharedParams;
 use serde_json::{json, Value};
@@ -115,7 +115,7 @@ fn assert_no_key(err: &StrategistError) {
 #[tokio::test]
 async fn success_updates_params_and_sends_key_and_model() {
     let (mock, cfg) = start(Reply::Content(
-        r#"{"fast_speed":900,"slow_speed":450,"center_band":300}"#.into(),
+        r#"{"fast_speed":900,"slow_speed":450,"center_band":300,"derivative_gain":150}"#.into(),
     ))
     .await;
     let params = shared();
@@ -125,6 +125,7 @@ async fn success_updates_params_and_sends_key_and_model() {
         slow_speed: 450,
         center_band: 300,
         lost_line_stop_after: 3,
+        derivative_gain: 150,
     };
     assert_eq!(
         outcome,
@@ -149,13 +150,16 @@ async fn success_updates_params_and_sends_key_and_model() {
 #[tokio::test]
 async fn out_of_range_values_are_clamped() {
     let (_mock, cfg) = start(Reply::Content(
-        r#"{"fast_speed":2500,"slow_speed":3000,"center_band":5}"#.into(),
+        r#"{"fast_speed":2500,"slow_speed":3000,"center_band":5,"derivative_gain":9999}"#.into(),
     ))
     .await;
     let params = shared();
     run(&cfg, &params).await.unwrap();
     let p = current(&params);
-    assert_eq!((p.fast_speed, p.slow_speed, p.center_band), (900, 900, 50));
+    assert_eq!(
+        (p.fast_speed, p.slow_speed, p.center_band, p.derivative_gain),
+        (900, 900, 50, 300)
+    );
     assert!(p.is_valid());
 }
 
@@ -169,6 +173,8 @@ async fn json_wrapped_in_text_still_parses() {
     run(&cfg, &params).await.unwrap();
     let p = current(&params);
     assert_eq!((p.fast_speed, p.slow_speed, p.center_band), (700, 350, 200));
+    // No derivative_gain in the answer: the current (default) gain stays.
+    assert_eq!(p.derivative_gain, PolicyParams::default().derivative_gain);
 }
 
 #[tokio::test]
@@ -307,4 +313,77 @@ async fn updated_params_drive_the_router() {
     let w = telemetry.lock().unwrap().take();
     assert_eq!((w.decisions, w.running_snapshots), (1, 1));
     assert_eq!(w.mean_speed, Some(600));
+}
+
+#[tokio::test]
+async fn single_running_snapshot_makes_no_request() {
+    // Below MIN_RUNNING_SNAPSHOTS the window is buffered, not sent: one
+    // snapshot must not retune the policy.
+    let (mock, cfg) = start(Reply::Content("{}".into())).await;
+    let params = shared();
+    let client = strategist::client(&cfg).unwrap();
+    let mut buffer = WindowBuffer::new();
+    let outcome = strategist::run_buffered(
+        &client,
+        &cfg,
+        &params,
+        &mut buffer,
+        window(1),
+        Instant::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, Outcome::Skipped);
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 0);
+    assert_eq!(current(&params), PolicyParams::default());
+    // run_once alone enforces the same threshold.
+    let outcome = strategist::run_once(&client, &cfg, &params, window(1))
+        .await
+        .unwrap();
+    assert_eq!(outcome, Outcome::Skipped);
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn failed_call_window_is_included_in_next_attempt() {
+    // HTTP 500 must not consume the window: the next successful call's
+    // telemetry includes the failed attempt's counts.
+    let (_mock, cfg) = start(Reply::ServerError).await;
+    let params = shared();
+    let client = strategist::client(&cfg).unwrap();
+    let mut buffer = WindowBuffer::new();
+    let err = strategist::run_buffered(
+        &client,
+        &cfg,
+        &params,
+        &mut buffer,
+        window(50),
+        Instant::now(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, StrategistError::Status(500)), "{err}");
+    assert_eq!(current(&params), PolicyParams::default());
+
+    let (mock, cfg) = start(Reply::Content(
+        r#"{"fast_speed":850,"slow_speed":450,"center_band":300}"#.into(),
+    ))
+    .await;
+    let client = strategist::client(&cfg).unwrap();
+    let outcome = strategist::run_buffered(
+        &client,
+        &cfg,
+        &params,
+        &mut buffer,
+        window(50),
+        Instant::now(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(outcome, Outcome::Updated { .. }));
+    let body = mock.body.lock().unwrap().clone().unwrap();
+    let user: Value =
+        serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(user["telemetry"]["running_snapshots"], 100);
+    assert_eq!(user["telemetry"]["decisions"], 110);
 }

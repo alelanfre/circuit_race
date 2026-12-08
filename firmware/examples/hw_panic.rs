@@ -5,6 +5,14 @@
 //! purpose. esp-backtrace prints the panic message and calls `custom_halt`,
 //! which resets the chip like `src/main.rs`. Second boot: the PRO CPU reset
 //! reason is a software reset, so print PASS and DONE, then idle.
+//!
+//! Limitation: the panic happens at duty 0, so this proves the
+//! panic -> `custom_halt` -> software-reset path, not that a spinning
+//! motor is cut. Raising the duty before the panic needs a bench setup
+//! with the wheels off the ground and a current-limited supply, and must
+//! be verified on hardware before it is trusted; until then the cut from
+//! a nonzero duty rests on `motor_off_and_reset` forcing GPIO11/GPIO12
+//! low and on the DRV8833 pull-downs after reset.
 #![no_std]
 #![no_main]
 
