@@ -13,6 +13,7 @@ mod pins;
 use agent_client::{AgentClient, LocalStubAgent};
 use circuit_race_core::control::{ControlInputs, Controller, ControllerConfig, CONTROL_PERIOD_MS};
 use circuit_race_core::line::MAX_SENSORS;
+use circuit_race_core::state::RunState;
 use circuit_race_core::traits::{BatteryMonitor, Clock, InputPin, LineSensor, MotorOutput};
 use esp_backtrace as _;
 use esp_hal::ledc::Ledc;
@@ -79,6 +80,9 @@ fn main() -> ! {
     // Cycles that overran their 50 ms slot (wrapping, reported once per second).
     let mut overruns: u32 = 0;
     let mut prev_state = controller.state();
+    // Previous raw button level, to log a START refused for calibration once
+    // per press instead of every cycle.
+    let mut prev_button_low = false;
     // Armed last: init failures above park in `halt()` with the motor never
     // enabled and are not reset-looped.
     let mut wdt = arm_motor_watchdog(board.timg0);
@@ -87,9 +91,10 @@ fn main() -> ! {
     loop {
         let now_ms = clock.now_ms();
         let n = ir.read_raw(&mut raw);
+        let button_low = button.is_low();
         let out = controller.step(&ControlInputs {
             now_ms,
-            button_low: button.is_low(),
+            button_low,
             raw_sensors: &raw[..n],
             battery_mv: battery.read_mv(),
             command: pending.take(),
@@ -100,6 +105,18 @@ fn main() -> ! {
         if let Some(ev) = out.event {
             println!("event {:?} -> {:?}", ev, out.state);
         }
+        // The core refuses START silently (event None) until every IR sensor
+        // has seen line and background; say so on each new press.
+        if button_low
+            && !prev_button_low
+            && out.state != RunState::Running
+            && !controller.calibration().is_valid()
+        {
+            println!(
+                "START refused: calibration not valid, sweep the sensors over line and background"
+            );
+        }
+        prev_button_low = button_low;
         if out.state != prev_state {
             println!(
                 "state {:?} -> {:?} (stop={:?}) t={}ms",
