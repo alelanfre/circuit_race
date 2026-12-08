@@ -32,7 +32,7 @@
 use core::net::SocketAddrV4;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
-use circuit_race_core::http::{parse_response, write_decide_request};
+use circuit_race_core::http::{parse_response, write_decide_request, HttpError};
 use circuit_race_core::protocol::{
     decode_command, encode_state, CarState, Command, MAX_STATE_JSON_LEN,
 };
@@ -112,11 +112,18 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(1_000);
 /// Idle TCP timeout (no ACK from the server for this long resets the socket).
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 /// Reconnect backoff after an error: starts here, doubles, capped below.
-const BACKOFF_MIN_MS: u64 = 100;
+/// The first retry is deliberately quick: the speed watchdog holds the last
+/// speed for 300 ms, so a single hiccup (one 40 ms exchange timeout, the
+/// socket reset, a fast TCP reconnect) must fit well inside that hold or
+/// every glitch ends the run. Repeated failures still back off to seconds.
+const BACKOFF_MIN_MS: u64 = 10;
 /// See [`BACKOFF_MIN_MS`].
 const BACKOFF_MAX_MS: u64 = 2_000;
 /// WiFi association retry period after a failed connect.
 const JOIN_RETRY: Duration = Duration::from_secs(5);
+/// Pause before re-associating after a disconnect, so a flapping access
+/// point cannot spin the link task (and its log lines) at full speed.
+const REJOIN_DELAY: Duration = Duration::from_secs(1);
 /// Link status line period (logs share UART0 with the control loop).
 const STATUS_PERIOD: Duration = Duration::from_secs(5);
 /// Scan period in scan-only mode.
@@ -287,6 +294,7 @@ fn spawn_tasks(spawner: Spawner, controller: WifiController<'static>) {
         AGENT_API_ADDR.unwrap_or("-"),
         if CAR_TOKEN.is_some() { "set" } else { "unset" }
     );
+    warn_about_settings();
 
     let seed = u64::from(esp_hal::rng::Rng::new().random()) << 32
         | u64::from(esp_hal::rng::Rng::new().random());
@@ -305,6 +313,41 @@ fn spawn_tasks(spawner: Spawner, controller: WifiController<'static>) {
         Some(api) => spawn_or_log(spawner.spawn_token(http_task(stack, api)), "http"),
         None => {
             println!("wifi: AGENT_API_ADDR missing or not ip:port: no agent (car stays stopped)")
+        }
+    }
+}
+
+/// One-time boot warnings for build-time settings that would otherwise fail
+/// silently at run time. Values themselves are never printed.
+fn warn_about_settings() {
+    if WIFI_PASSWORD.is_some_and(|password| password.len() < 8) {
+        // WPA2 passphrases are 8..=63 characters; the driver would accept
+        // the config and then never associate.
+        println!("wifi: warning: WIFI_PASSWORD is shorter than 8 characters (WPA2 minimum)");
+    }
+    if let Some(token) = CAR_TOKEN {
+        if token.len() < 16 {
+            println!(
+                "wifi: warning: CAR_TOKEN is shorter than 16 bytes; \
+                 the Decision API refuses to start with such a token"
+            );
+        }
+        // Probe with a worst-case body: if the request does not fit the
+        // fixed buffer, every exchange would fail the same silent way.
+        let host = AGENT_API_ADDR.unwrap_or_default();
+        if host.is_empty() {
+            return;
+        }
+        let mut req = [0u8; REQUEST_BYTES];
+        let body = [0u8; MAX_STATE_JSON_LEN];
+        match write_decide_request(&mut req, host, Some(token), &body) {
+            Ok(_) => {}
+            Err(HttpError::BufferFull) => println!(
+                "wifi: warning: CAR_TOKEN is too long for the {}-byte request buffer; \
+                 every exchange will fail",
+                REQUEST_BYTES
+            ),
+            Err(_) => println!("wifi: warning: CAR_TOKEN is not a valid header value"),
         }
     }
 }
@@ -359,6 +402,7 @@ async fn link_task(mut controller: WifiController<'static>) {
                     .map(|d| d.reason);
                 LINK_UP.store(false, Ordering::Relaxed);
                 println!("wifi: disconnected: {:?}", reason);
+                Timer::after(REJOIN_DELAY).await;
             }
             // Print the reason only (short line, the UART is shared).
             Err(ConnectionError::Failed(info)) => {
@@ -418,14 +462,82 @@ async fn status_task(stack: Stack<'static>) {
     }
 }
 
-/// Why an exchange failed (counted, not printed per cycle).
+/// Why an exchange failed. Kept distinct so the log can tell a wrong token
+/// (401) from a timeout or a malformed reply; see [`log_failure`].
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ExchangeError {
-    /// Encoding the state or the request failed.
-    Encode,
+    /// Encoding the state JSON failed.
+    EncodeState,
+    /// The request does not fit [`REQUEST_BYTES`] (token too long).
+    RequestTooLarge,
+    /// Host or token is not a valid header value.
+    InvalidHeader,
     /// Socket error or the server closed the connection.
     Io,
-    /// Not a usable 200 reply with a valid command.
-    Reply,
+    /// The API answered with a non-200 status (401: token mismatch).
+    HttpStatus(u16),
+    /// The reply is not valid HTTP framing for this client.
+    MalformedReply,
+    /// The reply uses an unsupported framing (e.g. chunked).
+    UnsupportedReply,
+    /// The reply body is not a valid command.
+    BadCommand,
+    /// The reply does not fit [`REPLY_BYTES`].
+    ReplyTooLarge,
+}
+
+/// Why the HTTP task dropped (or could not open) the connection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    /// TCP connect failed or timed out.
+    Connect,
+    /// The exchange did not finish within [`REPLY_TIMEOUT`].
+    Timeout,
+    /// The exchange failed; see [`ExchangeError`].
+    Exchange(ExchangeError),
+}
+
+/// Print why the link failed, but only when the cause changes: a
+/// misconfigured car reconnects forever, and the UART is shared with the
+/// control loop, so one line per cause (reset by the next success) is the
+/// most that may be printed. The token is never part of the message.
+fn log_failure(last: &mut Option<Failure>, failure: Failure) {
+    if *last == Some(failure) {
+        return;
+    }
+    *last = Some(failure);
+    match failure {
+        Failure::Connect => println!("wifi: cannot connect to the Decision API"),
+        Failure::Timeout => println!("wifi: exchange timed out ({} ms)", REPLY_TIMEOUT.as_millis()),
+        Failure::Exchange(ExchangeError::EncodeState) => {
+            println!("wifi: cannot encode the car state")
+        }
+        Failure::Exchange(ExchangeError::RequestTooLarge) => {
+            println!("wifi: request does not fit the buffer (CAR_TOKEN too long?)")
+        }
+        Failure::Exchange(ExchangeError::InvalidHeader) => {
+            println!("wifi: AGENT_API_ADDR or CAR_TOKEN is not a valid header value")
+        }
+        Failure::Exchange(ExchangeError::Io) => println!("wifi: socket error or connection closed"),
+        Failure::Exchange(ExchangeError::HttpStatus(401)) => {
+            println!("wifi: API answered 401: CAR_TOKEN does not match DECISION_API_TOKEN")
+        }
+        Failure::Exchange(ExchangeError::HttpStatus(status)) => {
+            println!("wifi: API answered HTTP {}", status)
+        }
+        Failure::Exchange(ExchangeError::MalformedReply) => {
+            println!("wifi: malformed HTTP reply from the API")
+        }
+        Failure::Exchange(ExchangeError::UnsupportedReply) => {
+            println!("wifi: unsupported HTTP reply framing (chunked?)")
+        }
+        Failure::Exchange(ExchangeError::BadCommand) => {
+            println!("wifi: reply body is not a valid command")
+        }
+        Failure::Exchange(ExchangeError::ReplyTooLarge) => {
+            println!("wifi: reply does not fit the {}-byte buffer", REPLY_BYTES)
+        }
+    }
 }
 
 /// Keep one keep-alive connection to the API and answer every new state.
@@ -438,6 +550,7 @@ async fn http_task(stack: Stack<'static>, api: SocketAddrV4) {
     let (rx, tx, req, reply) = (RX.take(), TX.take(), REQ.take(), REPLY.take());
     let host = AGENT_API_ADDR.unwrap_or_default();
     let mut backoff_ms = BACKOFF_MIN_MS;
+    let mut last_failure: Option<Failure> = None;
 
     loop {
         stack.wait_config_up().await;
@@ -469,14 +582,21 @@ async fn http_task(stack: Stack<'static>, api: SocketAddrV4) {
                         RTT_LAST_US.store(rtt, Ordering::Relaxed);
                         RTT_MAX_US.fetch_max(rtt, Ordering::Relaxed);
                         backoff_ms = BACKOFF_MIN_MS;
+                        last_failure = None;
                         if close {
                             break;
                         }
                     }
                     // Timeout or error: the connection state is unknown
                     // (a late reply may still come), so drop it.
-                    Ok(Err(_)) | Err(_) => {
+                    Ok(Err(e)) => {
                         RX_ERR.fetch_add(1, Ordering::Relaxed);
+                        log_failure(&mut last_failure, Failure::Exchange(e));
+                        break;
+                    }
+                    Err(_) => {
+                        RX_ERR.fetch_add(1, Ordering::Relaxed);
+                        log_failure(&mut last_failure, Failure::Timeout);
                         break;
                     }
                 }
@@ -484,6 +604,7 @@ async fn http_task(stack: Stack<'static>, api: SocketAddrV4) {
             API_UP.store(false, Ordering::Relaxed);
         } else {
             RX_ERR.fetch_add(1, Ordering::Relaxed);
+            log_failure(&mut last_failure, Failure::Connect);
         }
         // Reset (RST) rather than a graceful close: nothing more is wanted
         // from this connection. Give the stack a moment to send the RST.
@@ -505,9 +626,13 @@ async fn exchange(
     reply: &mut [u8],
 ) -> Result<(Command, bool), ExchangeError> {
     let mut body = [0u8; MAX_STATE_JSON_LEN];
-    let body_len = encode_state(state, &mut body).map_err(|_| ExchangeError::Encode)?;
-    let req_len = write_decide_request(req, host, CAR_TOKEN, &body[..body_len])
-        .map_err(|_| ExchangeError::Encode)?;
+    let body_len = encode_state(state, &mut body).map_err(|_| ExchangeError::EncodeState)?;
+    let req_len =
+        write_decide_request(req, host, CAR_TOKEN, &body[..body_len]).map_err(|e| match e {
+            HttpError::BufferFull => ExchangeError::RequestTooLarge,
+            HttpError::InvalidHeaderValue => ExchangeError::InvalidHeader,
+            HttpError::Malformed | HttpError::Unsupported => ExchangeError::MalformedReply,
+        })?;
 
     let mut sent = 0;
     while sent < req_len {
@@ -522,7 +647,7 @@ async fn exchange(
     loop {
         let free = reply.get_mut(filled..).filter(|f| !f.is_empty());
         let Some(free) = free else {
-            return Err(ExchangeError::Reply);
+            return Err(ExchangeError::ReplyTooLarge);
         };
         match socket.read(free).await {
             Ok(0) | Err(_) => return Err(ExchangeError::Io),
@@ -531,11 +656,13 @@ async fn exchange(
         match parse_response(&reply[..filled]) {
             Ok(None) => continue,
             Ok(Some(r)) if r.status == 200 => {
-                let cmd =
-                    decode_command(r.body(&reply[..filled])).map_err(|_| ExchangeError::Reply)?;
+                let cmd = decode_command(r.body(&reply[..filled]))
+                    .map_err(|_| ExchangeError::BadCommand)?;
                 return Ok((cmd, r.close));
             }
-            Ok(Some(_)) | Err(_) => return Err(ExchangeError::Reply),
+            Ok(Some(r)) => return Err(ExchangeError::HttpStatus(r.status)),
+            Err(HttpError::Unsupported) => return Err(ExchangeError::UnsupportedReply),
+            Err(_) => return Err(ExchangeError::MalformedReply),
         }
     }
 }

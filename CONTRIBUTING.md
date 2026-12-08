@@ -33,7 +33,7 @@ rustup target add thumbv7em-none-eabihf
 cargo build -p circuit-race-core --target thumbv7em-none-eabihf
 ```
 
-CI (`.github/workflows/ci.yml`) runs these host checks with `--locked`, plus a firmware job on esp toolchain `1.97.0.0`.
+CI (`.github/workflows/ci.yml`) runs these host checks with `--locked`, plus a firmware job on esp toolchain `1.97.0.0` that lints and builds the default, `serial-agent` and `wifi-agent` variants (examples included for the default and WiFi builds). The WiFi build is checked only and never uploaded; CI verifies the uploaded artifact is the default build by checking it contains no WiFi-only log strings.
 
 ## Firmware build
 
@@ -74,7 +74,7 @@ cargo run -p decision-api
 ```
 
 - Bind address from env `DECISION_API_ADDR` (default `127.0.0.1:8080`).
-- The default is loopback only. To let the car reach the API over WiFi, set `DECISION_API_ADDR=0.0.0.0:8080`. The API has no authentication: use it only on a trusted LAN.
+- The default is loopback only. To let the car reach the API over WiFi, set `DECISION_API_ADDR=0.0.0.0:8080` and `DECISION_API_TOKEN` (at least 16 bytes; the server refuses to start with a shorter one) to the same value as `CAR_TOKEN` in the firmware. It is one shared secret over plain HTTP, so use it only on a trusted LAN; see SOFTWARE.md, "WiFi agent".
 - Log level via `RUST_LOG` (default `info`).
 - Optional LLM strategist: set `OPENROUTER_API_KEY` (and optionally `OPENROUTER_MODEL`, default `perplexity/sonar`) to let an LLM retune the policy every 5 s within fixed safety limits; unset, the API runs the default policy. See `decision-api/.env.example` and SOFTWARE.md, "LLM strategist (OpenRouter)". Keep the key in your shell or an untracked `.env`.
 - `GET /health` returns `ok`.
@@ -97,6 +97,17 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/v1/decide -ContentType
 ```
 
 Expected response: `{"seq":42,"speed":800,"flags":0}` (position -250 is inside the center band).
+
+## Licensing of contributions
+
+Circuit Race is GPL-3.0-only, with the additional permission in
+[LICENSE-EXCEPTION.md](LICENSE-EXCEPTION.md) (GPL section 7) that allows
+conveying a `wifi-agent` build linked with Espressif's binary-only Wi-Fi
+libraries. By contributing, you agree that your contribution is licensed
+under GPL-3.0-only and that the same additional permission applies to it;
+without that, a combined WiFi firmware containing your code could not be
+conveyed. If you cannot grant this, say so in the pull request before the
+code is merged.
 
 ## Secrets
 

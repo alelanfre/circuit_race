@@ -12,8 +12,10 @@
 //!
 //! Optional car token: when `DECISION_API_TOKEN` is set and not blank,
 //! `POST /v1/decide` requires `Authorization: Bearer <token>` (see
-//! [`decision_api::AppConfig`]). The token is never logged; only "enabled"
-//! or "disabled" is.
+//! [`decision_api::AppConfig`]). A token shorter than
+//! [`decision_api::MIN_TOKEN_BYTES`] bytes refuses to start instead of
+//! silently running with a guessable secret. The token is never logged;
+//! only "enabled" or "disabled" is.
 
 use std::net::SocketAddr;
 
@@ -44,9 +46,23 @@ fn bind_addr(raw: Option<&str>) -> Result<SocketAddr, String> {
 const TOKEN_ENV: &str = "DECISION_API_TOKEN";
 
 /// The car token from the raw env value: `None` if unset or blank (spaces
-/// around a real token are trimmed).
-fn token_from_env(raw: Option<String>) -> Option<String> {
-    raw.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty())
+/// around a real token are trimmed). A set but too short token is an error
+/// (the server refuses to start): running with a guessable secret would be
+/// worse than not running, because it looks protected. The error never
+/// contains the token itself.
+fn token_from_env(raw: Option<String>) -> Result<Option<String>, String> {
+    let token = raw.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
+    if token
+        .as_ref()
+        .is_some_and(|t| t.len() < decision_api::MIN_TOKEN_BYTES)
+    {
+        return Err(format!(
+            "{TOKEN_ENV} is set but shorter than {} bytes; \
+             use a longer random token or unset it",
+            decision_api::MIN_TOKEN_BYTES
+        ));
+    }
+    Ok(token)
 }
 
 /// Resolves when Ctrl+C is pressed, so `axum::serve` can finish in-flight requests.
@@ -71,10 +87,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let addr = bind_addr(std::env::var(ADDR_ENV).ok().as_deref())?;
+    // Validate the token before binding: a too-short token must refuse to
+    // start, not start and then fail.
+    let token = token_from_env(std::env::var(TOKEN_ENV).ok())?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
     tracing::info!(%bound, "decision-api listening");
-    let token = token_from_env(std::env::var(TOKEN_ENV).ok());
     if token.is_some() {
         tracing::info!("car token check enabled ({TOKEN_ENV} set)");
     } else {
@@ -148,10 +166,23 @@ mod tests {
 
     #[test]
     fn blank_token_disables_the_check() {
-        assert_eq!(token_from_env(None), None);
-        assert_eq!(token_from_env(Some(String::new())), None);
-        assert_eq!(token_from_env(Some("  \t ".into())), None);
-        assert_eq!(token_from_env(Some(" abc ".into())), Some("abc".into()));
+        assert_eq!(token_from_env(None), Ok(None));
+        assert_eq!(token_from_env(Some(String::new())), Ok(None));
+        assert_eq!(token_from_env(Some("  \t ".into())), Ok(None));
+        assert_eq!(
+            token_from_env(Some(" a-long-enough-token ".into())),
+            Ok(Some("a-long-enough-token".into()))
+        );
+    }
+
+    #[test]
+    fn short_token_is_rejected_without_leaking_it() {
+        let err = token_from_env(Some("abc123".into())).unwrap_err();
+        assert!(err.contains(TOKEN_ENV), "{err}");
+        assert!(!err.contains("abc123"), "error must not echo the token: {err}");
+        // Exactly at the minimum is accepted.
+        let at_min = "x".repeat(decision_api::MIN_TOKEN_BYTES);
+        assert_eq!(token_from_env(Some(at_min.clone())), Ok(Some(at_min)));
     }
 
     #[test]

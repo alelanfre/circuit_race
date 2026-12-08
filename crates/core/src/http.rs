@@ -178,10 +178,15 @@ pub fn parse_response(buf: &[u8]) -> Result<Option<Response>, HttpError> {
         } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
             return Err(HttpError::Unsupported);
         } else if name.eq_ignore_ascii_case(b"connection") {
-            if value.eq_ignore_ascii_case(b"close") {
-                close = true;
-            } else if value.eq_ignore_ascii_case(b"keep-alive") {
-                close = false;
+            // The value is a comma-separated token list (e.g.
+            // "keep-alive, close"); `close` always wins, it is the safe side.
+            for token in value.split(|&b| b == b',') {
+                let token = trim(token);
+                if token.eq_ignore_ascii_case(b"close") {
+                    close = true;
+                } else if token.eq_ignore_ascii_case(b"keep-alive") && !close {
+                    close = false;
+                }
             }
         }
     }
@@ -291,6 +296,19 @@ mod tests {
         assert_eq!(r.status, 401);
         assert!(r.close);
         assert_eq!(r.body(buf), b"nope");
+    }
+
+    #[test]
+    fn connection_token_list_close_wins() {
+        for value in ["keep-alive, close", "close, keep-alive", "Keep-Alive , Close"] {
+            let buf = format!("HTTP/1.1 200 OK\r\nConnection: {value}\r\nContent-Length: 0\r\n\r\n");
+            assert!(
+                parse_response(buf.as_bytes()).unwrap().unwrap().close,
+                "{value}"
+            );
+        }
+        let buf = b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n";
+        assert!(!parse_response(buf).unwrap().unwrap().close);
     }
 
     #[test]

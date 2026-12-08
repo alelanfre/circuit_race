@@ -431,7 +431,7 @@ async fn device_codec_lost_line_stops() {
 // Optional car token (AppConfig::token / DECISION_API_TOKEN).
 // ---------------------------------------------------------------------------
 
-const TEST_TOKEN: &str = "test-token-123";
+const TEST_TOKEN: &str = "test-token-1234567890";
 
 fn app_with_token() -> axum::Router {
     decision_api::app_with_config(decision_api::AppConfig {
@@ -459,10 +459,10 @@ async fn token_configured_and_missing_header_is_401() {
 async fn token_configured_and_wrong_token_is_401() {
     for auth in [
         "Bearer wrong",
-        "Bearer test-token-12",
-        "Bearer test-token-1234",
-        "bearer test-token-123",
-        "test-token-123",
+        "Bearer test-token-123456789",
+        "Bearer test-token-12345678901",
+        "bearer test-token-1234567890",
+        "test-token-1234567890",
         "Basic dGVzdA==",
     ] {
         let (status, _) = post_with_auth(app_with_token(), Some(auth)).await;
