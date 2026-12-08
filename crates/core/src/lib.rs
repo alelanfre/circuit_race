@@ -14,7 +14,7 @@
 //! - [`motor`]: speed (0..=1000) to PWM duty conversion.
 //! - [`protocol`]: wire types exchanged with the Decision API (JSON).
 //! - [`control`]: the main-loop body minus hardware.
-//! - [`start_refusal`]: one log reason per refused START press.
+//! - [`start_refusal`]: why a START press was refused (for the log).
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 #![forbid(unsafe_code)]
 

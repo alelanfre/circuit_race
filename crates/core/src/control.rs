@@ -26,6 +26,7 @@ use crate::input_map::{InputEvent, InputMapper, DEBOUNCE_MS};
 use crate::line::{line_position, Calibration, MAX_SENSORS};
 use crate::motor::{clamp_speed, speed_to_duty};
 use crate::protocol::{CarState, Command, PROTOCOL_VERSION};
+use crate::start_refusal::RefusalReason;
 use crate::state::{RunState, StateEvent, StateMachine, StopReason};
 use crate::watchdog::{SpeedWatchdog, WatchdogStatus, HOLD_CYCLES, RAMP_CYCLES};
 
@@ -105,6 +106,9 @@ pub struct ControlOutput {
     /// measured battery is below the brownout threshold, or because the IR
     /// calibration is not valid yet, is reported as `None`.
     pub event: Option<InputEvent>,
+    /// Why a debounced START press was refused this cycle, if it was (once
+    /// per press: it comes from the same debounced event as a START).
+    pub refused: Option<RefusalReason>,
     /// Snapshot to send to the agent.
     pub car_state: CarState,
 }
@@ -188,8 +192,18 @@ impl Controller {
         // Same for an invalid IR calibration: every sensor would read 0, the
         // line would always be lost and the car would drive blind (or be
         // stopped at once by the agent). Sweep the sensors before START.
-        if event == Some(InputEvent::Start) && (low_battery || !self.calibration.is_valid()) {
-            event = None;
+        let mut refused = None;
+        if event == Some(InputEvent::Start) {
+            refused = if !self.calibration.is_valid() {
+                Some(RefusalReason::CalibrationInvalid)
+            } else if low_battery {
+                Some(RefusalReason::BatteryLow)
+            } else {
+                None
+            };
+            if refused.is_some() {
+                event = None;
+            }
         }
         match event {
             Some(InputEvent::Stop) => {
@@ -256,6 +270,7 @@ impl Controller {
             stop_reason: self.sm.stop_reason(),
             watchdog: self.wd.status(),
             event,
+            refused,
             car_state,
         }
     }
@@ -301,9 +316,27 @@ mod tests {
     fn start_refused_while_calibration_invalid() {
         let mut c = Controller::new(ControllerConfig::new(DUTY_MAX, 3));
         c.step(&inputs(0, false, None));
-        c.step(&inputs(50, true, None));
-        let out = c.step(&inputs(100, true, None));
+        c.step(&inputs(50, false, None));
+        c.step(&inputs(100, true, None));
+        let out = c.step(&inputs(150, true, None));
         assert_eq!(out.event, None);
+        assert_eq!(out.refused, Some(RefusalReason::CalibrationInvalid));
+        assert_eq!(out.state, RunState::Idle);
+        // Reported once per press, not on every held cycle.
+        assert_eq!(c.step(&inputs(200, true, None)).refused, None);
+    }
+
+    #[test]
+    fn start_refused_while_battery_low_reports_reason() {
+        let mut c = calibrated(ControllerConfig::new(DUTY_MAX, 3));
+        c.step(&inputs(0, false, None));
+        c.step(&inputs(50, false, None));
+        let mut i = inputs(100, true, None);
+        i.battery_mv = Some(3000);
+        c.step(&i);
+        i.now_ms = 150;
+        let out = c.step(&i);
+        assert_eq!(out.refused, Some(RefusalReason::BatteryLow));
         assert_eq!(out.state, RunState::Idle);
     }
 
@@ -385,6 +418,7 @@ mod tests {
         // First LOW sample while running: STOP in this very step.
         let out = c.step(&inputs(t + 100, true, cmd(6, 1000)));
         assert_eq!(out.event, Some(InputEvent::Stop));
+        assert_eq!(out.refused, None);
         assert_eq!((out.state, out.duty), (RunState::Stopped, 0));
     }
 
@@ -719,6 +753,7 @@ mod tests {
         assert_eq!(out.event, None);
         assert_eq!(out.state, RunState::Stopped);
         assert_eq!(out.stop_reason, Some(StopReason::Brownout));
+        assert_eq!(out.refused, Some(RefusalReason::BatteryLow));
     }
 
     #[test]

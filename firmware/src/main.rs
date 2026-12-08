@@ -13,8 +13,6 @@ mod pins;
 use agent_client::{AgentClient, LocalStubAgent};
 use circuit_race_core::control::{ControlInputs, Controller, ControllerConfig, CONTROL_PERIOD_MS};
 use circuit_race_core::line::MAX_SENSORS;
-use circuit_race_core::start_refusal::{RefusalInputs, StartRefusalReporter};
-use circuit_race_core::state::RunState;
 use circuit_race_core::traits::{BatteryMonitor, Clock, InputPin, LineSensor, MotorOutput};
 use esp_backtrace as _;
 use esp_hal::ledc::Ledc;
@@ -81,8 +79,6 @@ fn main() -> ! {
     // Cycles that overran their 50 ms slot (wrapping, reported once per second).
     let mut overruns: u32 = 0;
     let mut prev_state = controller.state();
-    // One log reason per refused START press (see core::start_refusal).
-    let mut refusal = StartRefusalReporter::new(cfg.debounce_ms);
     // Armed last: init failures above park in `halt()` with the motor never
     // enabled and are not reset-looped.
     let mut wdt = arm_motor_watchdog(board.timg0);
@@ -106,14 +102,7 @@ fn main() -> ! {
         if let Some(ev) = out.event {
             println!("event {:?} -> {:?}", ev, out.state);
         }
-        if let Some(reason) = refusal.update(&RefusalInputs {
-            now_ms,
-            button_low,
-            was_running: prev_state == RunState::Running,
-            is_running: out.state == RunState::Running,
-            calibration_valid: controller.calibration().is_valid(),
-            battery_low: battery_mv.is_some_and(|mv| mv < cfg.brownout_mv),
-        }) {
+        if let Some(reason) = out.refused {
             println!("START refused: {}", reason.message());
         }
         if out.state != prev_state {
