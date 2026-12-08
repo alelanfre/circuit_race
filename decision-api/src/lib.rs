@@ -23,14 +23,19 @@
 //! car sending 20 requests per second does not flood the log.
 //!
 //! Line-lost streak: the router keeps one counter of consecutive RUNNING
-//! snapshots without the line (v0 drives a single car), reset when the line
-//! is seen or the car is not RUNNING. See [`policy::LOST_LINE_STOP_AFTER`].
+//! snapshots without the line per client IP address (one car per IP), reset
+//! when the line is seen or the car is not RUNNING. The server must be run
+//! with `into_make_service_with_connect_info::<SocketAddr>()` (see main.rs);
+//! without it every client shares one counter. See [`policy::LOST_LINE_STOP_AFTER`].
 
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::{
-    extract::{DefaultBodyLimit, State},
+    extract::{ConnectInfo, DefaultBodyLimit, State},
+    http::Extensions,
     http::StatusCode,
     routing::get,
     routing::post,
@@ -52,16 +57,31 @@ const MAX_BODY_BYTES: usize = 1024;
 // Compile-time guard: the largest state the car can send must always fit.
 const _: () = assert!(MAX_STATE_JSON_LEN <= MAX_BODY_BYTES);
 
-/// Set after the first version mismatch has been logged as a warning.
+/// Set after a version mismatch has been logged as a warning; cleared by the
+/// next request with the right version, so a later mismatch warns again.
 static VERSION_MISMATCH_WARNED: AtomicBool = AtomicBool::new(false);
 
-/// Build the HTTP router. Each router has its own line-lost streak counter.
+/// Line-lost streak and the seq of the last snapshot that changed it.
+#[derive(Debug, Default)]
+struct LostStreak {
+    count: u16,
+    last_seq: Option<u32>,
+}
+
+/// Line-lost streaks per client IP (`None` = client address unknown).
+type Streaks = HashMap<Option<IpAddr>, LostStreak>;
+
+/// Bound on tracked clients: a LAN with a few cars never gets near it; past
+/// it the map is cleared rather than grown without limit.
+const MAX_TRACKED_CLIENTS: usize = 64;
+
+/// Build the HTTP router. Each router has its own line-lost streak counters.
 pub fn app() -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/v1/decide", post(decide))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .with_state(Arc::new(Mutex::new(0u16)))
+        .with_state(Arc::new(Mutex::new(Streaks::new())))
 }
 
 /// `true` if every field is inside the range the car can produce.
@@ -78,7 +98,8 @@ async fn health() -> &'static str {
 }
 
 async fn decide(
-    State(lost_streak): State<Arc<Mutex<u16>>>,
+    State(streaks): State<Arc<Mutex<Streaks>>>,
+    extensions: Extensions,
     Json(state): Json<CarState>,
 ) -> Result<Json<Command>, (StatusCode, &'static str)> {
     if state.version != PROTOCOL_VERSION {
@@ -93,19 +114,31 @@ async fn decide(
         }
         return Err((StatusCode::BAD_REQUEST, "unsupported protocol version"));
     }
+    VERSION_MISMATCH_WARNED.store(false, Ordering::Relaxed);
     if !in_range(&state) {
         return Err((StatusCode::UNPROCESSABLE_ENTITY, "field out of range"));
     }
     let streak = {
         // A poisoned lock only means another request panicked; the counter is
         // still a plain number, so keep using it.
-        let mut lost = lost_streak.lock().unwrap_or_else(|e| e.into_inner());
-        *lost = if state.line_position.is_none() && state.state == RunState::Running {
-            lost.saturating_add(1)
+        let client = extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(addr)| addr.ip());
+        let mut streaks = streaks.lock().unwrap_or_else(|e| e.into_inner());
+        if streaks.len() >= MAX_TRACKED_CLIENTS && !streaks.contains_key(&client) {
+            streaks.clear();
+        }
+        let lost = streaks.entry(client).or_default();
+        if state.line_position.is_none() && state.state == RunState::Running {
+            // A retried snapshot (same seq) must not count twice.
+            if lost.last_seq != Some(state.seq) {
+                lost.count = lost.count.saturating_add(1);
+            }
         } else {
-            0
-        };
-        *lost
+            lost.count = 0;
+        }
+        lost.last_seq = Some(state.seq);
+        lost.count
     };
     let cmd = policy::decide(&state, streak);
     tracing::debug!(

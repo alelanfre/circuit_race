@@ -54,9 +54,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
     tracing::info!(%bound, "decision-api listening");
-    axum::serve(listener, decision_api::app())
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    // Connect info gives each car (client IP) its own line-lost streak.
+    axum::serve(
+        listener,
+        decision_api::app().into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     Ok(())
 }
 

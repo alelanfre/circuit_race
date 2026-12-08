@@ -39,10 +39,11 @@ async fn post_json_to(app: axum::Router, body: impl Into<String>) -> (StatusCode
     send_to(app, req).await
 }
 
-/// POST `n` RUNNING snapshots without the line to one router, return the last command.
-async fn post_lost_running(app: &axum::Router, n: u16) -> Command {
+/// POST `n` RUNNING snapshots without the line to one router, with seqs
+/// starting at `first_seq`, and return the last command.
+async fn post_lost_running(app: &axum::Router, first_seq: u32, n: u16) -> Command {
     let mut last = None;
-    for seq in 0..u32::from(n) {
+    for seq in first_seq..first_seq + u32::from(n) {
         let json = state_json(|s| {
             s.seq = seq;
             s.line_position = None;
@@ -94,10 +95,10 @@ async fn decide_accepts_wire_example() {
 #[tokio::test]
 async fn decide_line_lost_stops_after_streak() {
     let app = decision_api::app();
-    let cmd = post_lost_running(&app, LOST_LINE_STOP_AFTER - 1).await;
+    let cmd = post_lost_running(&app, 0, LOST_LINE_STOP_AFTER - 1).await;
     assert_eq!(cmd.speed, 0);
     assert!(!cmd.is_stop());
-    let cmd = post_lost_running(&app, 1).await;
+    let cmd = post_lost_running(&app, u32::from(LOST_LINE_STOP_AFTER), 1).await;
     assert_eq!(cmd.speed, 0);
     assert!(cmd.is_stop());
 }
@@ -105,14 +106,86 @@ async fn decide_line_lost_stops_after_streak() {
 #[tokio::test]
 async fn line_seen_resets_lost_streak() {
     let app = decision_api::app();
-    post_lost_running(&app, LOST_LINE_STOP_AFTER - 1).await;
+    post_lost_running(&app, 0, LOST_LINE_STOP_AFTER - 1).await;
     let seen = state_json(|s| {
+        s.seq = 50;
         s.line_position = Some(0);
         s.state = RunState::Running;
     });
     assert_eq!(post_json_to(app.clone(), seen).await.0, StatusCode::OK);
-    let cmd = post_lost_running(&app, 1).await;
+    let cmd = post_lost_running(&app, 51, 1).await;
     assert!(!cmd.is_stop());
+}
+
+#[tokio::test]
+async fn retried_snapshot_does_not_advance_lost_streak() {
+    let app = decision_api::app();
+    let lost = state_json(|s| {
+        s.seq = 5;
+        s.line_position = None;
+        s.state = RunState::Running;
+    });
+    for _ in 0..LOST_LINE_STOP_AFTER + 2 {
+        let (status, body) = post_json_to(app.clone(), lost.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        let cmd: Command = serde_json::from_slice(&body).unwrap();
+        assert!(!cmd.is_stop());
+    }
+}
+
+#[tokio::test]
+async fn non_running_snapshots_do_not_charge_lost_streak() {
+    let app = decision_api::app();
+    for seq in 0..u32::from(LOST_LINE_STOP_AFTER) {
+        let idle = state_json(|s| {
+            s.seq = seq;
+            s.line_position = None;
+            s.state = RunState::Idle;
+        });
+        assert_eq!(post_json_to(app.clone(), idle).await.0, StatusCode::OK);
+    }
+    let running = state_json(|s| {
+        s.seq = 100;
+        s.line_position = None;
+        s.state = RunState::Running;
+    });
+    let (_, body) = post_json_to(app.clone(), running).await;
+    let cmd: Command = serde_json::from_slice(&body).unwrap();
+    assert!(!cmd.is_stop());
+}
+
+#[tokio::test]
+async fn each_client_ip_has_its_own_lost_streak() {
+    use axum::extract::ConnectInfo;
+    let app = decision_api::app();
+    let post_from = |ip: [u8; 4], seq: u32, state: RunState| {
+        let app = app.clone();
+        async move {
+            let json = state_json(|s| {
+                s.seq = seq;
+                s.line_position = None;
+                s.state = state;
+            });
+            let mut req = Request::post("/v1/decide")
+                .header("content-type", "application/json")
+                .body(Body::from(json))
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(std::net::SocketAddr::from((ip, 40000))));
+            let (_, body) = send_to(app, req).await;
+            serde_json::from_slice::<Command>(&body).unwrap()
+        }
+    };
+    let car_a = [192, 168, 1, 10];
+    let car_b = [192, 168, 1, 11];
+    for seq in 0..u32::from(LOST_LINE_STOP_AFTER) - 1 {
+        assert!(!post_from(car_a, seq, RunState::Running).await.is_stop());
+        // Car B idling without the line must not reset car A's streak.
+        post_from(car_b, seq, RunState::Idle).await;
+    }
+    let seq = u32::from(LOST_LINE_STOP_AFTER) - 1;
+    assert!(post_from(car_a, seq, RunState::Running).await.is_stop());
+    assert!(!post_from(car_b, 100, RunState::Running).await.is_stop());
 }
 
 #[tokio::test]
@@ -247,18 +320,18 @@ async fn device_codec_round_trip_worst_case() {
 #[tokio::test]
 async fn device_codec_lost_line_stops() {
     let app = decision_api::app();
-    let state = CarState {
-        seq: 7,
-        line_position: None,
-        state: RunState::Running,
-        ..CarState::default()
-    };
-    let mut buf = [0u8; MAX_STATE_JSON_LEN];
-    let len = encode_state(&state, &mut buf).unwrap();
-    let json = String::from_utf8(buf[..len].to_vec()).unwrap();
     let mut cmd = None;
-    for _ in 0..LOST_LINE_STOP_AFTER {
-        let (status, body) = post_json_to(app.clone(), json.clone()).await;
+    for seq in 5..5 + u32::from(LOST_LINE_STOP_AFTER) {
+        let state = CarState {
+            seq,
+            line_position: None,
+            state: RunState::Running,
+            ..CarState::default()
+        };
+        let mut buf = [0u8; MAX_STATE_JSON_LEN];
+        let len = encode_state(&state, &mut buf).unwrap();
+        let json = String::from_utf8(buf[..len].to_vec()).unwrap();
+        let (status, body) = post_json_to(app.clone(), json).await;
         assert_eq!(status, StatusCode::OK);
         cmd = Some(decode_command(&body).unwrap());
     }
