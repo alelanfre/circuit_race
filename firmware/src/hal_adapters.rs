@@ -2,6 +2,8 @@
 
 use circuit_race_core::traits::{BatteryMonitor, Clock, InputPin, LineSensor, MotorOutput};
 use esp_hal::analog::adc::{Adc, AdcConfig, AdcPin, Attenuation};
+use esp_hal::delay::Delay;
+use esp_hal::gpio::interconnect::PeripheralOutput;
 use esp_hal::gpio::{DriveMode, Input, InputConfig, Level, Output, OutputConfig, Pull};
 use esp_hal::ledc::channel::{self, ChannelHW, ChannelIFace};
 use esp_hal::ledc::timer::{self, TimerIFace};
@@ -60,7 +62,8 @@ impl Clock for SystemClock {
 /// DRV8833 channel A: AIN1 = LEDC PWM, AIN2 = constant LOW (forward only).
 pub struct LedcMotor<'a> {
     channel: channel::Channel<'a, LowSpeed>,
-    _dir: Output<'a>,
+    /// AIN2, held low for the whole life of the motor (forward only).
+    dir: Output<'a>,
 }
 
 /// Errors while configuring the motor PWM.
@@ -95,11 +98,13 @@ pub fn motor_timer<'a>(ledc: &mut Ledc<'a>) -> Result<timer::Timer<'a, LowSpeed>
 }
 
 impl<'a> LedcMotor<'a> {
-    /// Create the motor output with duty 0 (motor off).
+    /// Create the motor output with duty 0 (motor off). `pwm_pin` is GPIO11 in
+    /// the firmware; the bench test `hw_pwm` passes a frozen output signal of
+    /// the same pad so it can read the level back.
     pub fn new(
         ledc: &Ledc<'a>,
         timer: &'a timer::Timer<'a, LowSpeed>,
-        pwm_pin: GPIO11<'a>,
+        pwm_pin: impl PeripheralOutput<'a>,
         dir_pin: GPIO12<'a>,
     ) -> Result<Self, MotorInitError> {
         let dir = Output::new(dir_pin, Level::Low, OutputConfig::default());
@@ -110,11 +115,39 @@ impl<'a> LedcMotor<'a> {
             drive_mode: DriveMode::PushPull,
         })
         .map_err(MotorInitError::Channel)?;
-        Ok(Self {
-            channel: ch,
-            _dir: dir,
-        })
+        Ok(Self { channel: ch, dir })
     }
+
+    /// `true` while the direction pin (AIN2) is driven low (forward only).
+    #[allow(dead_code)] // used by the bench test examples/hw_pwm.rs
+    pub fn dir_is_low(&self) -> bool {
+        self.dir.is_set_low()
+    }
+}
+
+/// Time given to esp-println to push the rest of a panic message out of the
+/// UART TX FIFO (128 bytes, ~11 ms at 115200 baud) before the chip resets.
+/// Measured on the bench: without it the message was cut off.
+pub const PANIC_FLUSH_MS: u32 = 50;
+
+/// Panic path (esp-backtrace `custom_halt`): force the motor off, let the
+/// panic text reach the serial log, then reset the chip.
+///
+/// The motor is cut first by taking GPIO11 (AIN1) and GPIO12 (AIN2) back as
+/// plain GPIO outputs driven low, which disconnects the LEDC PWM from the pad
+/// (DRV8833 both inputs low = coast). Only then the short flush delay runs,
+/// so the motor never runs during it. After `software_reset` the pins are
+/// inputs and the DRV8833 pull-downs keep the motor off.
+pub fn motor_off_and_reset() -> ! {
+    // SAFETY: only called from the panic handler, after the application
+    // stopped running; nothing else uses these pins afterwards.
+    let pwm = unsafe { GPIO11::steal() };
+    let dir = unsafe { GPIO12::steal() };
+    // Named bindings (not `_`) keep the outputs alive until the reset.
+    let _pwm = Output::new(pwm, Level::Low, OutputConfig::default());
+    let _dir = Output::new(dir, Level::Low, OutputConfig::default());
+    Delay::new().delay_millis(PANIC_FLUSH_MS);
+    esp_hal::system::software_reset()
 }
 
 impl MotorOutput for LedcMotor<'_> {

@@ -43,8 +43,8 @@ fn main() -> ! {
     // GPIO11 at the last duty on its own. We therefore re-arm the TIMG0 MWDT
     // (see `arm_motor_watchdog`) right before the loop and feed it once per
     // cycle; on expiry it resets the whole chip, GPIO11/12 fall back to inputs
-    // and the DRV8833 internal pull-downs stop the motor. A panic resets the
-    // chip at once through `custom_halt` below.
+    // and the DRV8833 internal pull-downs stop the motor. A panic cuts the
+    // motor and resets the chip through `custom_halt` below.
     let peripherals = esp_hal::init(esp_hal::Config::default());
     let board = pins::BoardPins::take(peripherals);
 
@@ -63,7 +63,7 @@ fn main() -> ! {
     let mut ir = IrArray::new(board.adc1, board.ir_left, board.ir_center, board.ir_right);
     let mut battery = NoBattery;
     let clock = SystemClock;
-    let mut agent = LocalStubAgent;
+    let mut agent = LocalStubAgent::default();
 
     let cfg = ControllerConfig::new(motor.max_duty(), ir.sensor_count());
     let mut controller = Controller::new(cfg);
@@ -166,12 +166,13 @@ fn arm_motor_watchdog(timg0: TIMG0<'static>) -> Wdt<TIMG0<'static>> {
 
 /// Called by esp-backtrace (feature `custom-halt`) after it has printed the
 /// panic message and backtrace. Instead of parking in `loop {}` with LEDC
-/// still driving the motor, reset the chip immediately: after reset GPIO11 and
-/// GPIO12 are inputs and the DRV8833 pull-downs stop the motor. The car then
-/// boots in IDLE and needs a physical START press.
+/// still driving the motor: force GPIO11/GPIO12 low (motor off), give the
+/// UART a moment to send the end of the panic text, then reset the chip (see
+/// `hal_adapters::motor_off_and_reset`). The car then boots in IDLE and needs
+/// a physical START press.
 #[no_mangle]
 fn custom_halt() -> ! {
-    esp_hal::system::software_reset()
+    hal_adapters::motor_off_and_reset()
 }
 
 /// Print the pin assignment once at boot (helps when wiring the car).
