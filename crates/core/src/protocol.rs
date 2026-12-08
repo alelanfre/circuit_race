@@ -6,21 +6,25 @@
 //! with the same types.
 //!
 //! Example `CarState`:
-//! `{"version":1,"seq":42,"line_position":-250,"sensors":[0,120,900,40,0],"sensor_count":5,"speed":600,"battery_mv":3900,"state":"running"}`
+//! `{"version":2,"car_id":7,"seq":42,"uptime_ms":12345,"state":"running","stop_reason":null,"watchdog":"fresh","calibrated":true,"line_position":-250,"sensors":[0,120,900,40,0],"sensor_count":5,"speed":600,"last_cmd_seq":41,"battery_mv":3900}`
 //!
 //! Example `Command`: `{"seq":42,"speed":700,"flags":0}`
 
 use serde::{Deserialize, Serialize};
 
 pub use crate::line::MAX_SENSORS;
-pub use crate::state::RunState;
+pub use crate::state::{RunState, StopReason};
+use crate::watchdog::WatchdogStatus;
 
 /// Protocol version carried in every [`CarState`]. Bump on breaking changes.
-pub const PROTOCOL_VERSION: u16 = 1;
+/// v2 added `car_id`, `uptime_ms`, `stop_reason`, `watchdog`, `calibrated`,
+/// `last_cmd_seq` and made `battery_mv` nullable.
+pub const PROTOCOL_VERSION: u16 = 2;
 
-/// Upper bound of an encoded [`CarState`] in bytes (worst case is 169 bytes:
-/// all numeric fields at their maximum width). Size device buffers with this.
-pub const MAX_STATE_JSON_LEN: usize = 256;
+/// Upper bound of an encoded [`CarState`] in bytes (worst case is 308 bytes:
+/// all numeric fields at their maximum width, longest enum names). Size
+/// device buffers with this.
+pub const MAX_STATE_JSON_LEN: usize = 384;
 
 /// Upper bound of an encoded [`Command`] in bytes (worst case 44 bytes).
 pub const MAX_COMMAND_JSON_LEN: usize = 64;
@@ -31,14 +35,57 @@ pub mod flags {
     pub const STOP: u8 = 0b0000_0001;
 }
 
+/// Software watchdog state as sent to the agent (`"fresh"`, `"holding"`,
+/// `"ramping"`, `"expired"`), without the cycle counters of
+/// [`WatchdogStatus`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchdogState {
+    /// A fresh command drove this cycle.
+    Fresh,
+    /// Commands missed, last speed held.
+    Holding,
+    /// Commands missed, speed ramping to zero.
+    Ramping,
+    /// Motor cut; a physical START is needed.
+    #[default]
+    Expired,
+}
+
+impl From<WatchdogStatus> for WatchdogState {
+    fn from(status: WatchdogStatus) -> Self {
+        match status {
+            WatchdogStatus::Fresh => Self::Fresh,
+            WatchdogStatus::Holding { .. } => Self::Holding,
+            WatchdogStatus::Ramping { .. } => Self::Ramping,
+            WatchdogStatus::Expired => Self::Expired,
+        }
+    }
+}
+
 /// Telemetry snapshot sent by the car every control cycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CarState {
     /// Always [`PROTOCOL_VERSION`] when produced by this crate.
     pub version: u16,
+    /// Identifier of the car (from the chip MAC); the agent keeps per-car
+    /// state with it.
+    pub car_id: u32,
     /// Monotonic sequence number of this snapshot (wraps at `u32::MAX`).
     pub seq: u32,
-    /// Line position in `-1000..=1000` (0 = centered), `None` if the line is lost.
+    /// Milliseconds since boot (wraps after ~49 days).
+    pub uptime_ms: u32,
+    /// Current run state.
+    pub state: RunState,
+    /// Why the car is stopped, `None` unless `state` is `stopped`.
+    pub stop_reason: Option<StopReason>,
+    /// Software watchdog state after this cycle.
+    pub watchdog: WatchdogState,
+    /// `true` once every IR sensor is calibrated. While `false` the car
+    /// refuses START, sends `sensors` all 0 and `line_position: null`.
+    pub calibrated: bool,
+    /// Line position in `-1000..=1000` (0 = centered), `None` if the line is
+    /// lost or the sensors are not calibrated (see `calibrated`).
     pub line_position: Option<i16>,
     /// Normalized sensor readings `0..=1000`, left to right; entries at index
     /// `>= sensor_count` are 0.
@@ -47,23 +94,30 @@ pub struct CarState {
     pub sensor_count: u8,
     /// Speed currently applied (after the watchdog), `0..=1000`.
     pub speed: u16,
-    /// Logic battery voltage in millivolts, 0 if not measured.
-    pub battery_mv: u16,
-    /// Current run state.
-    pub state: RunState,
+    /// `seq` of the last speed command accepted in the current RUNNING
+    /// session, `None` before the first one (or while not running a session).
+    pub last_cmd_seq: Option<u32>,
+    /// Logic battery voltage in millivolts, `None` if not measured.
+    pub battery_mv: Option<u16>,
 }
 
 impl Default for CarState {
     fn default() -> Self {
         Self {
             version: PROTOCOL_VERSION,
+            car_id: 0,
             seq: 0,
+            uptime_ms: 0,
+            state: RunState::Idle,
+            stop_reason: None,
+            watchdog: WatchdogState::Expired,
+            calibrated: false,
             line_position: None,
             sensors: [0; MAX_SENSORS],
             sensor_count: 0,
             speed: 0,
-            battery_mv: 0,
-            state: RunState::Idle,
+            last_cmd_seq: None,
+            battery_mv: None,
         }
     }
 }
@@ -129,13 +183,19 @@ mod tests {
     fn sample() -> CarState {
         CarState {
             version: PROTOCOL_VERSION,
+            car_id: 7,
             seq: 42,
+            uptime_ms: 12_345,
+            state: RunState::Running,
+            stop_reason: None,
+            watchdog: WatchdogState::Fresh,
+            calibrated: true,
             line_position: Some(-250),
             sensors: [0, 120, 900, 40, 0],
             sensor_count: 5,
             speed: 600,
-            battery_mv: 3900,
-            state: RunState::Running,
+            last_cmd_seq: Some(41),
+            battery_mv: Some(3900),
         }
     }
 
@@ -162,16 +222,7 @@ mod tests {
 
     #[test]
     fn worst_case_state_fits_buffer() {
-        let s = CarState {
-            version: u16::MAX,
-            seq: u32::MAX,
-            line_position: Some(i16::MIN),
-            sensors: [u16::MAX; MAX_SENSORS],
-            sensor_count: u8::MAX,
-            speed: u16::MAX,
-            battery_mv: u16::MAX,
-            state: RunState::Stopped,
-        };
+        let s = worst_state(i16::MIN);
         let mut buf = [0u8; MAX_STATE_JSON_LEN];
         assert!(encode_state(&s, &mut buf).is_ok());
         let c = Command {
@@ -210,7 +261,7 @@ mod tests {
     }
 
     /// Canonical CarState JSON from the protocol documentation (byte-for-byte).
-    const CANONICAL_STATE: &str = r#"{"version":1,"seq":42,"line_position":-250,"sensors":[0,120,900,40,0],"sensor_count":5,"speed":600,"battery_mv":3900,"state":"running"}"#;
+    const CANONICAL_STATE: &str = r#"{"version":2,"car_id":7,"seq":42,"uptime_ms":12345,"state":"running","stop_reason":null,"watchdog":"fresh","calibrated":true,"line_position":-250,"sensors":[0,120,900,40,0],"sensor_count":5,"speed":600,"last_cmd_seq":41,"battery_mv":3900}"#;
     /// Canonical Command JSON from the protocol documentation (byte-for-byte).
     const CANONICAL_COMMAND: &str = r#"{"seq":42,"speed":700,"flags":0}"#;
 
@@ -255,32 +306,38 @@ mod tests {
     }
 
     // (2) Worst-case sizes. Measured with serde-json-core 0.6:
-    //   worst-case CarState  (Some(i16::MIN)) = 169 bytes
-    //   worst-case CarState  (Some(-1000))    = 168 bytes
+    //   worst-case CarState  (Some(i16::MIN)) = 308 bytes
+    //   worst-case CarState  (Some(-1000))    = 307 bytes
     //   worst-case Command   (u32::MAX, u16::MAX, u8::MAX) = 44 bytes
-    // All fit well inside MAX_STATE_JSON_LEN (256) and MAX_COMMAND_JSON_LEN (64).
+    // All fit inside MAX_STATE_JSON_LEN (384) and MAX_COMMAND_JSON_LEN (64).
 
     fn worst_state(line: i16) -> CarState {
         CarState {
             version: u16::MAX,
+            car_id: u32::MAX,
             seq: u32::MAX,
+            uptime_ms: u32::MAX,
+            state: RunState::Stopped,
+            stop_reason: Some(StopReason::AgentTimeout),
+            watchdog: WatchdogState::Expired,
+            calibrated: false,
             line_position: Some(line),
             sensors: [u16::MAX; MAX_SENSORS],
             sensor_count: u8::MAX,
             speed: u16::MAX,
-            battery_mv: u16::MAX,
-            state: RunState::Stopped,
+            last_cmd_seq: Some(u32::MAX),
+            battery_mv: Some(u16::MAX),
         }
     }
 
     #[test]
     fn worst_case_state_length_is_measured_and_fits() {
         let min_line = encode_state_to_string(&worst_state(i16::MIN));
-        assert_eq!(min_line.len(), 169, "{min_line}");
+        assert_eq!(min_line.len(), 308, "{min_line}");
         assert!(min_line.len() <= MAX_STATE_JSON_LEN);
 
         let neg_1000 = encode_state_to_string(&worst_state(-1000));
-        assert_eq!(neg_1000.len(), 168, "{neg_1000}");
+        assert_eq!(neg_1000.len(), 307, "{neg_1000}");
         assert!(neg_1000.len() <= MAX_STATE_JSON_LEN);
     }
 
