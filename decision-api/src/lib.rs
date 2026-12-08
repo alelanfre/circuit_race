@@ -26,9 +26,14 @@
 //! Line-lost streak: the router keeps one counter of consecutive RUNNING
 //! snapshots without the line per `car_id` (protocol v2), reset when the line
 //! is seen or the car is not RUNNING. See [`policy::LOST_LINE_STOP_AFTER`].
+//!
+//! Policy parameters live in a shared [`SharedParams`] (defaults unless the
+//! optional [`strategist`] changes them) and every decision is recorded in a
+//! shared [`SharedTelemetry`] window. Handlers copy the parameters out and
+//! release the lock at once, so the 20 Hz path never waits on the strategist.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::{
@@ -45,6 +50,16 @@ use circuit_race_core::protocol::{
 };
 
 pub mod policy;
+pub mod strategist;
+pub mod telemetry;
+
+use policy::PolicyParams;
+use telemetry::Telemetry;
+
+/// Policy parameters shared between the router and the strategist.
+pub type SharedParams = Arc<RwLock<PolicyParams>>;
+/// Telemetry window shared between the router and the strategist.
+pub type SharedTelemetry = Arc<Mutex<Telemetry>>;
 
 /// Maximum accepted request body, in bytes. The car never sends more than
 /// `MAX_STATE_JSON_LEN` (256) bytes; 1024 is 4x headroom for formatting
@@ -117,13 +132,36 @@ type Streaks = HashMap<u32, LostStreak>;
 /// the new client is served fail-safe (STOP as soon as the line is lost).
 const MAX_TRACKED_CLIENTS: usize = 64;
 
-/// Build the HTTP router. Each router has its own line-lost streak counters.
+/// State shared by the request handlers of one router.
+#[derive(Clone)]
+struct AppState {
+    streaks: Arc<Mutex<Streaks>>,
+    params: SharedParams,
+    telemetry: SharedTelemetry,
+}
+
+/// Build the HTTP router with default policy parameters. Each router has its
+/// own line-lost streak counters, parameters and telemetry.
 pub fn app() -> Router {
-    Router::new()
+    app_with_handles().0
+}
+
+/// Like [`app`], but also return the shared parameters and telemetry so a
+/// strategist can read the telemetry and update the parameters.
+pub fn app_with_handles() -> (Router, SharedParams, SharedTelemetry) {
+    let params: SharedParams = Arc::new(RwLock::new(PolicyParams::default()));
+    let telemetry: SharedTelemetry = Arc::new(Mutex::new(Telemetry::default()));
+    let state = AppState {
+        streaks: Arc::new(Mutex::new(Streaks::new())),
+        params: Arc::clone(&params),
+        telemetry: Arc::clone(&telemetry),
+    };
+    let router = Router::new()
         .route("/health", get(health))
         .route("/v1/decide", post(decide))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .with_state(Arc::new(Mutex::new(Streaks::new())))
+        .with_state(state);
+    (router, params, telemetry)
 }
 
 /// `true` if every field is inside the range the car can produce and the v2
@@ -187,7 +225,7 @@ async fn health() -> &'static str {
 }
 
 async fn decide(
-    State(streaks): State<Arc<Mutex<Streaks>>>,
+    State(app): State<AppState>,
     Json(state): Json<CarState>,
 ) -> Result<Json<Command>, (StatusCode, &'static str)> {
     if state.version != PROTOCOL_VERSION {
@@ -205,11 +243,13 @@ async fn decide(
     if !in_range(&state) {
         return Err((StatusCode::UNPROCESSABLE_ENTITY, "field out of range"));
     }
+    // Copy the parameters out; the guard is dropped at the end of the line.
+    let params = *app.params.read().unwrap_or_else(|e| e.into_inner());
     let streak = {
         let client = state.car_id;
         // A poisoned lock only means another request panicked; the counters
         // are still plain numbers, so keep using them.
-        let mut streaks = streaks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut streaks = app.streaks.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         if streaks.len() >= MAX_TRACKED_CLIENTS && !streaks.contains_key(&client) {
             let evictable = streaks
@@ -229,13 +269,18 @@ async fn decide(
                 .or_insert_with(|| LostStreak::new(now));
             update_streak(lost, &state, now)
         } else if state.state == RunState::Running && state.line_position.is_none() {
-            // Untracked (table full of racing cars): fail safe, stop at once.
-            policy::LOST_LINE_STOP_AFTER
+            // Untracked (table full of racing cars): fail safe, stop at once
+            // whatever the current threshold.
+            u16::MAX
         } else {
             0
         }
     };
-    let cmd = policy::decide(&state, streak);
+    let cmd = policy::decide(&state, streak, &params);
+    app.telemetry
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record(&state, &cmd);
     tracing::debug!(
         seq = state.seq,
         line_position = ?state.line_position,
