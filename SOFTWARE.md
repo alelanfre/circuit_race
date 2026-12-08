@@ -15,17 +15,19 @@ crates/core/src/          (circuit-race-core, no_std, zero heap)
   line.rs         Calibration + weighted-average line position (None when lost)
   motor.rs        Speed 0..=1000 -> PWM duty, clamped, forward-only (plain and with minimum duty)
   throttle.rs     Throttle shaping: acceleration limit, minimum effective duty
-  protocol.rs     CarState / Command JSON types (serde, PROTOCOL_VERSION 1)
+  protocol.rs     CarState / Command JSON types (serde, PROTOCOL_VERSION 2)
+  http.rs         HTTP/1.1 framing of POST /v1/decide for the WiFi agent (no heap)
   control.rs      Controller::step: the main loop body minus hardware
   start_refusal.rs RefusalReason: why a START press was refused (log text)
 firmware/src/             (not in the workspace)
   main.rs         Init, 20 Hz loop, ~1 Hz status log
   pins.rs         Single source of pin constants
   hal_adapters.rs Core traits on esp-hal LEDC PWM / GPIO / ADC1
-  agent_client.rs AgentClient trait + LocalStubAgent
+  agent_client.rs AgentClient trait + LocalStubAgent (+ SerialAgent, feature serial-agent)
+  wifi_agent.rs   WifiAgent: WiFi + embassy-net + HTTP on core 1 (feature wifi-agent)
 decision-api/src/         (axum server)
-  main.rs         Bind from DECISION_API_ADDR, RUST_LOG
-  lib.rs          Router: GET /health, POST /v1/decide
+  main.rs         Bind from DECISION_API_ADDR, RUST_LOG, optional DECISION_API_TOKEN
+  lib.rs          Router: GET /health, POST /v1/decide (optional Bearer token check)
   policy.rs       Rule-based policy
 ```
 
@@ -37,7 +39,7 @@ Runs at 20 Hz (`CONTROL_PERIOD_MS = 50`):
 2. `Controller::step(inputs)`, where inputs include the command received since the last cycle.
 3. `motor.set_duty(out.duty)`. `out.duty` comes from the shaped speed (see "Throttle shaping"), not straight from the agent command.
 4. `agent.send(&out.car_state)` queues the snapshot; the next cycle starts with `agent.poll()`, which returns the newest reply received (non-blocking).
-5. Log status about once per second (every 20 cycles).
+5. Log status about once per second (every 20 cycles; every 100 cycles = 5 s with `wifi-agent`).
 
 The firmware boots in IDLE with motor duty 0.
 
@@ -116,7 +118,7 @@ Both resets were verified on the bench with the self-tests below (`hw_watchdog`:
 
 ## Protocol
 
-JSON, integers only, `PROTOCOL_VERSION = 2` (the API rejects any other version with `400`). Encoded with `serde-json-core` on the device and `serde_json` on the host. Line lost is `line_position: null`. Command flags: bit `STOP = 1`. The v0 policy answers speed 0 while the line is lost and adds the STOP flag only after `LOST_LINE_STOP_AFTER` (3) consecutive RUNNING snapshots without it, so a gap or one noisy read does not end the run. The API keeps one count per `car_id` (not authenticated yet: any device on the LAN can send snapshots with another car's id; per-car tokens are planned with the WiFi client): only snapshots with a newer `seq` count, so retries and late snapshots are ignored, and a non-RUNNING snapshot resets the count. An older non-RUNNING snapshot is taken as a reboot (count and `seq` baseline reset) if its `uptime_ms` is at least 1 s behind the last accepted one, if it arrives at least 1 s after the last accepted one, or if its `seq` is below 100 while the last one was at least 100 higher and at least 200 ms have passed since the last accepted snapshot. Up to 64 cars are tracked; a new one evicts an entry with no count in progress or not updated for 1 s, and if none can be evicted (all cars racing) it is served fail-safe: STOP on its first RUNNING snapshot without the line. Fields out of range (`sensor_count` > 5, `line_position` outside -1000..=1000, `speed` > 1000) get `422`.
+JSON, integers only, `PROTOCOL_VERSION = 2` (the API rejects any other version with `400`). Encoded with `serde-json-core` on the device and `serde_json` on the host. Line lost is `line_position: null`. Command flags: bit `STOP = 1`. The v0 policy answers speed 0 while the line is lost and adds the STOP flag only after `LOST_LINE_STOP_AFTER` (3) consecutive RUNNING snapshots without it, so a gap or one noisy read does not end the run. The API keeps one count per `car_id` (without `DECISION_API_TOKEN` any device on the LAN can send snapshots with another car's id; the optional token is one shared secret, not a per-car identity): only snapshots with a newer `seq` count, so retries and late snapshots are ignored, and a non-RUNNING snapshot resets the count. An older non-RUNNING snapshot is taken as a reboot (count and `seq` baseline reset) if its `uptime_ms` is at least 1 s behind the last accepted one, if it arrives at least 1 s after the last accepted one, or if its `seq` is below 100 while the last one was at least 100 higher and at least 200 ms have passed since the last accepted snapshot. Up to 64 cars are tracked; a new one evicts an entry with no count in progress or not updated for 1 s, and if none can be evicted (all cars racing) it is served fail-safe: STOP on its first RUNNING snapshot without the line. Fields out of range (`sensor_count` > 5, `line_position` outside -1000..=1000, `speed` > 1000) get `422`.
 
 CarState (device to agent):
 
@@ -152,11 +154,58 @@ The firmware link to the agent is non-blocking (`AgentClient::poll` at the start
 
 ## Agent link
 
-The Decision API binds to `DECISION_API_ADDR` (default `127.0.0.1:8080`, loopback only). For the car to reach it over WiFi, set `DECISION_API_ADDR=0.0.0.0:8080`. The API has no authentication: expose it only on a trusted LAN.
+The Decision API binds to `DECISION_API_ADDR` (default `127.0.0.1:8080`, loopback only). For the car to reach it over WiFi, set `DECISION_API_ADDR=0.0.0.0:8080`. Authentication is optional (`DECISION_API_TOKEN`, see "WiFi agent"); traffic is plain HTTP, so expose the API only on a trusted LAN.
 
 USB serial bridge (bench, before WiFi): build the firmware with `cargo build --release --features serial-agent` and flash it. The car then prints `S {CarState}` on UART0 every cycle and reads `C {Command}` lines on UART0 RX (GPIO44); human logs stay on the same port. On the PC run the Decision API and `cargo run -p serial-bridge --release -- --port COM4 --api 127.0.0.1:8080` (any free port: set the same one in `DECISION_API_ADDR`). The bridge POSTs each state, writes the reply back, prints the car's log lines as `[car] ...` and every 5 s a `stats:` line (relayed, rejected, HTTP errors, latency). The status line's `agent_rx=ok/bad` counts the commands the car received. Bench result: 20 states/s relayed, ~1 ms mean round trip, `agent_rx` +20/s, `overruns=0`.
 
-The Milestone 4 WiFi client is not implemented yet. `LocalStubAgent` echoes the state `seq` and returns speed 300/1000 while the line is seen, so Milestones 1 and 2 run without WiFi. Like the Decision API policy it answers speed 0 while the line is lost and adds the STOP flag after 3 consecutive RUNNING snapshots without it (`STUB_LOST_LINE_STOP_AFTER`).
+Default build: `LocalStubAgent` echoes the state `seq` and returns speed 300/1000 while the line is seen, so Milestones 1 and 2 run without WiFi. Like the Decision API policy it answers speed 0 while the line is lost and adds the STOP flag after 3 consecutive RUNNING snapshots without it (`STUB_LOST_LINE_STOP_AFTER`).
+
+## WiFi agent
+
+Feature `wifi-agent` (`cargo build --release --features wifi-agent`), mutually exclusive with `serial-agent` (a `compile_error!` stops a build with both). It links Espressif's binary-only Wi-Fi libraries through `esp-radio`; the default build contains none of them. Licensing: [LICENSE-EXCEPTION.md](LICENSE-EXCEPTION.md) (GPL section 7 permission).
+
+Architecture (`firmware/src/wifi_agent.rs`):
+
+- Core 0 runs the unchanged blocking 50 ms control loop. `WifiAgent::send` stores the newest `CarState` in an `embassy_sync` `Signal` (latest wins, never waits); `WifiAgent::poll` takes the newest `Command` from a second `Signal` (`try_take`). The status line's `agent_rx=ok/err` counts valid commands and failed exchanges or connects.
+- Core 1 runs the `esp-radio` WiFi driver (station mode, power saving off), the `embassy-net` stack (DHCP) and an `esp-rtos` embassy executor with four tasks: link (associate, retry every 5 s), net (packet pump), http, status.
+- The HTTP task keeps one keep-alive TCP connection to `AGENT_API_ADDR` (Nagle off). For each new state it sends `POST /v1/decide` with `Content-Type: application/json`, `Content-Length` and, when `CAR_TOKEN` is set, `Authorization: Bearer <token>`, then reads the reply. The whole exchange must finish in 40 ms (`REPLY_TIMEOUT`, under one control period); then the command goes to the `Signal`. On any error (timeout, non-200 status such as 401, bad JSON, connection closed) the socket is reset and reopened with a backoff of 100 ms doubling to 2 s: a late reply is never read as the answer to a newer state. After a reconnect only states taken from then on are sent. Framing (request builder, response parser) is `crates/core/src/http.rs`, host-tested.
+- Startup, before the motor watchdog is armed: heap, then `esp_rtos::start` on core 0 with TIMG1 timer 0 and `FROM_CPU_INTR0`, then `esp_rtos::start_second_core` with `CPU_CTRL`, `FROM_CPU_INTR1` and a 16 KiB stack. Core 0 waits up to 5 s for the radio (`wifi: radio ready on core 1 after N ms`, ~55 ms on the bench), then continues with the normal init. TIMG0 stays the motor watchdog.
+- esp-rtos runs on both cores: its "second core only" mode does not support the WiFi driver. The control loop is therefore the esp-rtos main task of core 0, raised to the top priority (31), so it is never time-sliced and unpinned RTOS threads (the esp-radio timer thread) go to core 1. The WiFi MAC interrupt stays bound to core 0 by esp-radio, so core 0 also runs that short ISR. Bench result in scan mode: `overruns=0`.
+- Logs: one link status line every 5 s (`wifi: link=up ip=... api=up ok=N err=M rtt_ms=last/max`) plus one line per association change. UART0 is shared with the control loop, so nothing is printed per request. With `wifi-agent` the control loop's own status line is printed every 5 s instead of every 1 s (`LOG_EVERY_CYCLES` in main.rs): esp-println keeps interrupts off on the printing core for the whole line, core 0 also serves the WiFi MAC interrupt and the esp-rtos timer alarm, and a ~200-char line at 115200 baud holds them for ~18 ms. An exchange in flight at that moment can miss `REPLY_TIMEOUT` when the round trip is above ~20 ms; it is counted in `err`, the socket reconnects after the backoff, and the speed watchdog holds then ramps down the car (fail-safe).
+
+Numbers (all in `wifi_agent.rs`): heap 100 KiB (`HEAP_RECLAIMED_BYTES` 64 KiB in bootloader-reclaimed RAM + `HEAP_DRAM_BYTES` 36 KiB, the esp-radio quick-start sizes), core-1 stack 16 KiB (`CORE1_STACK_BYTES`; the esp-radio docs warn 8 KiB is often too small), TCP buffers 1 KiB each, connect timeout 1 s, idle socket timeout 5 s. `esp-radio` is built at `opt-level = 3` (its docs require 2 or 3).
+
+Credentials, build time only (`option_env!`, read when the firmware is compiled; an empty value counts as unset):
+
+| Variable | Meaning |
+|---|---|
+| `WIFI_SSID` | network name; unset = scan-only mode (below) |
+| `WIFI_PASSWORD` | WPA2 passphrase; unset = open network. Never printed |
+| `AGENT_API_ADDR` | Decision API as `ip:port` (no DNS on the car) |
+| `CAR_TOKEN` | optional Bearer token. Never printed (boot shows only `token=set/unset`) |
+
+Copy `firmware/.env.example` to `firmware/.env` (untracked, `.env` is in `.gitignore`), fill it in, load it into the shell and build in the same shell:
+
+```powershell
+# PowerShell, in firmware/
+Get-Content .env | Where-Object { $_ -match '^\s*[A-Z_]+=' } | ForEach-Object {
+    $k, $v = $_ -split '=', 2; Set-Item "env:$($k.Trim())" $v.Trim() }
+cargo build --release --features wifi-agent
+```
+
+```sh
+# bash, in firmware/
+set -a; . ./.env; set +a
+cargo build --release --features wifi-agent
+```
+
+Cargo rebuilds when one of these variables changes. The values are stored in plain text in the firmware image: never share an ELF/BIN built with real values. Clear them (`Remove-Item env:WIFI_*,env:AGENT_API_ADDR,env:CAR_TOKEN` or a new shell) before building an image to share.
+
+Scan-only mode: without `WIFI_SSID` the radio never connects. It scans every 10 s and prints `wifi: scan found <n> networks`, which checks the radio without credentials. The car then never receives a command, so the core watchdog keeps it stopped (a START leads to `AgentTimeout`).
+
+Token: when the Decision API runs with `DECISION_API_TOKEN` set (not blank), `POST /v1/decide` requires `Authorization: Bearer <token>` and answers `401` otherwise, before the body is parsed; `/health` stays open. The comparison is constant-time and the token is never logged (the server logs only "car token check enabled/disabled"). Set the same value as `CAR_TOKEN` in the firmware. Plain HTTP: the token protects against other devices on a trusted LAN, not against someone sniffing the WiFi traffic.
+
+Failure behaviour: WiFi down, no DHCP lease, API unreachable, timeouts, 401 or bad replies all mean no command for that cycle. The core watchdog then holds the last speed for 300 ms, ramps to zero in 500 ms and stops the car (`AgentTimeout`); a physical START is needed after the link comes back. The control loop never waits on the network. If the radio does not come up at boot (`wifi: radio init failed` or `timeout`), the car boots normally and behaves the same way.
 
 ## LLM strategist (OpenRouter)
 

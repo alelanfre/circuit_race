@@ -24,6 +24,22 @@ Board: ESP32-S3 (rev v0.2, 8 MB flash, CP210x USB-UART bridge on UART0).
 
 Sensor count in v0: `IR_SENSOR_COUNT = 3`, `IR_GPIOS = [4, 5, 6]` (left to right).
 
+## Non-GPIO peripherals
+
+| Peripheral | Role | Build |
+|------------|------|-------|
+| TIMG0 (MWDT) | Hardware motor watchdog, 200 ms | all |
+| SYSTIMER | esp-hal time base (`Instant`) | all |
+| LEDC timer 0 / channel 0 | Motor PWM | all |
+| ADC1 | IR sensors | all |
+| UART0 | Logs (TX GPIO43); serial agent RX GPIO44 | all / `serial-agent` |
+| TIMG1 timer 0 | esp-rtos scheduler tick and embassy-time alarm | `wifi-agent` |
+| FROM_CPU_INTR0 / FROM_CPU_INTR1 | esp-rtos context switch, core 0 / core 1 | `wifi-agent` |
+| CPU_CTRL | Starts core 1 (network stack) | `wifi-agent` |
+| WIFI | Station radio | `wifi-agent` |
+
+The WiFi build uses no extra GPIO. These peripherals are taken in `firmware/src/pins.rs` (`WifiPeripherals`).
+
 ## Avoided pins
 
 | GPIO | Reason |
