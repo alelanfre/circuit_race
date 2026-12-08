@@ -1,14 +1,18 @@
-[package]
-name = "circuit_race"
+# Cargo workspace for the host-side crates.
+#
+# `firmware/` is deliberately EXCLUDED: it targets xtensa-esp32s3-none-elf with
+# the `esp` toolchain and has its own Cargo.toml, .cargo/config.toml and
+# rust-toolchain.toml. Build it from inside `firmware/`.
+[workspace]
+resolver = "2"
+members = ["crates/core", "decision-api"]
+exclude = ["firmware"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-only"
-description = "Autonomous miniature race car firmware: onboard handler for an AI driving agent"
 repository = "https://github.com/alelanfre/circuit_race"
-
-[dependencies]
-# HAL and board support will be selected per target (e.g. esp-hal, rp2040-hal)
-# Keep this file lean: the controller is an executor, not a thinker.
 
 [profile.release]
 opt-level = 3

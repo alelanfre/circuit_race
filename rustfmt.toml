@@ -1,0 +1,2 @@
+# Minimal rustfmt config: match the crate edition and keep rustfmt defaults.
+edition = "2021"
