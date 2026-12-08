@@ -12,6 +12,7 @@ mod pins;
 
 use agent_client::{AgentClient, LocalStubAgent};
 use circuit_race_core::control::{ControlInputs, Controller, ControllerConfig, CONTROL_PERIOD_MS};
+use circuit_race_core::input_map::DEBOUNCE_MS;
 use circuit_race_core::line::MAX_SENSORS;
 use circuit_race_core::state::RunState;
 use circuit_race_core::traits::{BatteryMonitor, Clock, InputPin, LineSensor, MotorOutput};
@@ -80,9 +81,11 @@ fn main() -> ! {
     // Cycles that overran their 50 ms slot (wrapping, reported once per second).
     let mut overruns: u32 = 0;
     let mut prev_state = controller.state();
-    // Previous raw button level, to log a START refused for calibration once
-    // per press instead of every cycle.
-    let mut prev_button_low = false;
+    // Since when the button has been LOW (None = released) and whether this
+    // press was already reported, to log a START refused for calibration once
+    // per debounced press, not on bounces or noise.
+    let mut button_low_since: Option<u64> = None;
+    let mut refusal_reported = false;
     // Armed last: init failures above park in `halt()` with the motor never
     // enabled and are not reset-looped.
     let mut wdt = arm_motor_watchdog(board.timg0);
@@ -106,17 +109,24 @@ fn main() -> ! {
             println!("event {:?} -> {:?}", ev, out.state);
         }
         // The core refuses START silently (event None) until every IR sensor
-        // has seen line and background; say so on each new press.
-        if button_low
-            && !prev_button_low
-            && out.state != RunState::Running
-            && !controller.calibration().is_valid()
-        {
-            println!(
-                "START refused: calibration not valid, sweep the sensors over line and background"
-            );
+        // has seen line and background; say so once per press held for at
+        // least DEBOUNCE_MS (the same time the core needs to accept a START).
+        if button_low {
+            let since = *button_low_since.get_or_insert(now_ms);
+            if !refusal_reported
+                && now_ms.saturating_sub(since) >= DEBOUNCE_MS
+                && out.state != RunState::Running
+                && !controller.calibration().is_valid()
+            {
+                refusal_reported = true;
+                println!(
+                    "START refused: calibration not valid, sweep the sensors over line and background"
+                );
+            }
+        } else {
+            button_low_since = None;
+            refusal_reported = false;
         }
-        prev_button_low = button_low;
         if out.state != prev_state {
             println!(
                 "state {:?} -> {:?} (stop={:?}) t={}ms",
