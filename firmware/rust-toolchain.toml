@@ -1,0 +1,4 @@
+# The Xtensa (ESP32-S3) target needs Espressif's `esp` Rust fork, installed with
+# `espup install`. Load its environment first: `. $HOME/export-esp.ps1`.
+[toolchain]
+channel = "esp"

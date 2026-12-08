@@ -1,17 +1,12 @@
-# Python
-__pycache__/
-*.py[cod]
-*.egg-info/
-.venv/
-venv/
+# Rust build output (unanchored: matches /target and /firmware/target)
+target/
+**/*.rs.bk
+*.pdb
 
-# MicroPython / CircuitPython
-*.mpy
-boot.py
+# Lockfiles: Cargo.lock (root) and firmware/Cargo.lock MUST be committed.
+# Do not add Cargo.lock here; it pins reproducible builds.
 
-# Build artifacts
-build/
-dist/
+# Firmware build artifacts (ESP32-S3 images)
 *.elf
 *.bin
 *.hex
@@ -30,6 +25,13 @@ dist/
 !.env.example
 secrets.h
 config_local.h
+secrets.toml
+*.pem
+*.key
+firmware/cfg.toml
+
+# Local Claude Code settings (may hold personal overrides)
+.claude/settings.local.json
 
 # OS
 .DS_Store

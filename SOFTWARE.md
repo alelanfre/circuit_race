@@ -1,48 +1,129 @@
 # Software Architecture (Rust)
 
-Firmware for the ESP32 handler, written in Rust `no_std` with the `esp-hal` / `esp-idf-hal` ecosystem. The controller is an executor, not a thinker: all driving decisions come from the remote Decision API.
+The ESP32-S3 firmware is bare-metal Rust: `esp-hal` 1.2, `no_std`, no ESP-IDF, no `std`. Target `xtensa-esp32s3-none-elf`; logs go through `esp-println` on UART0 (CP210x). The controller is an executor, not a thinker: driving decisions come from the remote Decision API. All control logic lives in a host-testable `no_std` crate.
 
-## Module layout (planned)
+See [pins.md](pins.md) for the pin map and [CONTRIBUTING.md](CONTRIBUTING.md) for build and flash steps.
+
+## Module layout
 
 ```
-firmware/
-├── src/
-│   ├── main.rs           # Entry point, init, main loop
-│   ├── sensors.rs        # IR line array reading + calibration
-│   ├── input_map.rs      # Physical pin-to-ground -> software events
-│   ├── agent_client.rs   # HTTP client for the Decision API
-│   ├── actuators.rs      # PWM motor control via LEDC
-│   ├── watchdog.rs       # Timeout + safe stop
-│   └── power.rs          # Battery monitoring (optional ADC)
-├── Cargo.toml
-└── build.rs
+crates/core/src/          (circuit-race-core, no_std, zero heap)
+  traits.rs       Hardware abstraction: Clock, MotorOutput, InputPin, LineSensor, BatteryMonitor
+  input_map.rs    Pin-to-ground -> debounced START/STOP events (30 ms, active low)
+  state.rs        State machine IDLE -> RUNNING -> STOPPED, with stop reasons
+  watchdog.rs     Hold-then-ramp speed watchdog (HOLD_CYCLES, RAMP_CYCLES)
+  line.rs         Calibration + weighted-average line position (None when lost)
+  motor.rs        Speed 0..=1000 -> PWM duty, clamped, forward-only
+  protocol.rs     CarState / Command JSON types (serde, PROTOCOL_VERSION 1)
+  control.rs      Controller::step: the main loop body minus hardware
+  start_refusal.rs RefusalReason: why a START press was refused (log text)
+firmware/src/             (not in the workspace)
+  main.rs         Init, 20 Hz loop, ~1 Hz status log
+  pins.rs         Single source of pin constants
+  hal_adapters.rs Core traits on esp-hal LEDC PWM / GPIO / ADC1
+  agent_client.rs AgentClient trait + LocalStubAgent
+decision-api/src/         (axum server)
+  main.rs         Bind from DECISION_API_ADDR, RUST_LOG
+  lib.rs          Router: GET /health, POST /v1/decide
+  policy.rs       Rule-based policy
 ```
 
 ## Main loop
 
-1. Read IR sensors (blocking, <1ms).
-2. Check physical inputs (START/STOP button).
-3. If running: serialize sensor state -> POST to Decision API.
-4. Parse response (target speed 0-1000, optional flags).
-5. Apply PWM duty cycle to motor driver.
-6. Reset watchdog timer.
-7. Sleep to target period (e.g. 50ms for 20Hz decision rate).
+Runs at 20 Hz (`CONTROL_PERIOD_MS = 50`):
 
-## Safety rules
+1. Read button, IR sensors and battery (battery is not fitted yet, reads as unknown).
+2. `Controller::step(inputs)`, where inputs include the command received since the last cycle.
+3. `motor.set_duty(out.duty)`.
+4. `agent.exchange(&out.car_state)` returns the next pending command.
+5. Log status about once per second (every 20 cycles).
 
-- If the API call fails or times out, the watchdog trips and the motor is cut.
-- Last known-safe command is held only for a bounded number of cycles, then full stop.
-- Brownout detection: if logic voltage drops below threshold, enter safe state.
+The firmware boots in IDLE with motor duty 0.
 
-## Dependencies (planned)
+## Step precedence
 
-- `esp-hal` for peripheral access (LEDC, GPIO, ADC).
-- `esp-wifi` + `smoltcp` or `reqwless` for HTTPS to the Decision API.
-- `serde` for state serialization (JSON).
-- `embassy` for async if the 20Hz loop proves too tight.
+Highest first:
+
+1. Brownout: only while RUNNING, battery below `BROWNOUT_MV` (3300 mV). Immediate cut, STOPPED.
+2. Physical button: while RUNNING the first LOW sample is a STOP (see "State machine and button") and the motor is cut in that same cycle, with no ramp; START re-arms the watchdog and sets the sequence session floor. A START is refused while a measured battery is below `BROWNOUT_MV`, and while the IR calibration is not valid yet (sweep the sensors over line and background first). The reason is reported in `ControlOutput::refused` and logged on the serial port as `START refused: <reason>` once per debounced press.
+3. Agent STOP flag: STOPPED (reason `AgentStop`).
+4. Watchdog expiry: STOPPED (reason `AgentTimeout`); needs a physical START.
+5. Agent speed.
+
+Sequence rules (`crates/core/src/control.rs`):
+
+- `Command.seq` MUST echo the `CarState.seq` it answers. `CarState.seq` increases by one every cycle (wrapping). An agent that uses its own counter is ignored and the car stops with `AgentTimeout` after about 800 ms.
+- START sets a session floor (`start_seq` = the car seq of the START cycle). Replies to snapshots from before START are dropped entirely, both speed and STOP flag, so a late reply cannot drive or stop the car right after a restart. Replies whose seq is ahead of the last snapshot actually sent are dropped too (counted as missed), so a corrupted seq cannot starve later genuine replies.
+- A speed is used only if its `seq` is strictly newer than the last accepted one; a duplicate or older reply counts as a missed cycle for the watchdog.
+- A STOP flag from the current session is honored even if its `seq` is a duplicate or out of order.
+- "Newer" uses serial-number arithmetic: the distance `seq - last` modulo 2^32 must be in `1..=2^31-1` (`SEQ_HALF_RANGE = u32::MAX / 2`), so it keeps working when `seq` wraps around.
+
+Battery sense is not fitted yet (`BATTERY_SENSE_FITTED = false`, the firmware uses `NoBattery`), so the battery reads as unknown and the brownout path cannot trigger on the current hardware.
+
+## Line sensing
+
+While IDLE the controller records min/max per sensor (calibration). Calibration only widens and is reset only by a reboot: sweep the bumper over line and background before the first START, and reboot if a reading spike skewed it (see issues.md). A sensor whose span is below `MIN_CALIBRATION_SPAN` (100 raw counts) reads as 0. Normalized values are 0..=1000; the line position is a weighted average from -1000 (left) to 1000 (right), and `None` when every sensor is below `LINE_DETECT_THRESHOLD` (300). The core expects the raw value to rise over the line; `IR_INVERT_RAW` in `firmware/src/hal_adapters.rs` flips it if the sensor module works the other way (unverified until the bench test).
+
+## State machine and button
+
+IDLE -> RUNNING -> STOPPED. START works from IDLE or STOPPED; STOP from IDLE or RUNNING. One button: a press while running is STOP, otherwise START.
+
+Button timing (real behavior): the firmware samples the button once per control cycle (20 Hz, every 50 ms).
+
+- STOP (while RUNNING): fast path, no debounce. The first LOW sample after a debounced release stops the car in that same cycle, so STOP takes effect 0-50 ms after the press. A button still held from the START press does not count; it must be released first. A press that lands in the brownout cycle is still a STOP (it never turns into a START). Trade-off: one noisy LOW sample stops the car (fail-safe); check for false stops on the bench.
+- START (IDLE or STOPPED): debounced (`DEBOUNCE_MS = 30`). A level is accepted only when it is unchanged after 30 ms, which can be confirmed only at the next sample, so START needs LOW on two consecutive samples: hold the button about 100 ms.
+
+History: [issues.md](issues.md) ("STOP button latency").
+
+At boot the button is treated as already pressed, so a held or shorted button never starts the car; a release must be seen first.
+
+## Safety: watchdog
+
+On a missed or late agent command:
+
+1. Hold the last valid speed for `HOLD_CYCLES = 6` cycles (300 ms at 20 Hz).
+2. Ramp linearly to zero over `RAMP_CYCLES = 10` cycles (500 ms).
+3. Then the watchdog is Expired and the car goes to STOPPED (`AgentTimeout`) until a physical START.
+
+Physical STOP and brownout cut the motor with no ramp, in the cycle where they are detected (a STOP press is detected on the first LOW sample, 0-50 ms, see above). Rationale and history: [issues.md](issues.md).
+
+## Safety: hardware watchdog and panic
+
+The software watchdog above only works while the main loop runs. Two firmware mechanisms cover a hung or crashed loop (`firmware/src/main.rs`):
+
+- Hardware watchdog: the TIMG0 main watchdog (MWDT) is armed right before the control loop with `HW_WATCHDOG_TIMEOUT_MS = 200` (4 control periods) and fed once per finished cycle. If the loop stalls for more than 200 ms, stage 0 resets the whole chip.
+- Panic: `esp-backtrace` prints the panic message and backtrace on UART0, then `custom_halt` calls `esp_hal::system::software_reset()`.
+
+After either reset, GPIO11/GPIO12 return to inputs and the DRV8833 internal pull-downs keep the motor off; the firmware boots again in IDLE with duty 0 and needs a physical START. Init failures before the watchdog is armed park in `halt()` with the motor never enabled (no reset loop).
+
+Bench checks still pending: a deliberate stall over 200 ms must reset the chip; a long panic backtrace may be cut short if printing takes more than 200 ms (the motor is safe either way).
+
+## Protocol
+
+JSON, integers only, `PROTOCOL_VERSION = 1`. Encoded with `serde-json-core` on the device and `serde_json` on the host. Line lost is `line_position: null`. Command flags: bit `STOP = 1`. The v0 policy answers speed 0 while the line is lost and adds the STOP flag only after `LOST_LINE_STOP_AFTER` (3) consecutive RUNNING snapshots without it, so a gap or one noisy read does not end the run. The API keeps one count per client IP (cars behind the same NAT share it): only snapshots with a newer `seq` count, so retries and late snapshots are ignored, and a non-RUNNING snapshot resets the count. An older non-RUNNING snapshot is taken as a reboot (count and `seq` baseline reset) if it arrives at least 1 s after the last accepted one, or if its `seq` is below 100 while the last one was at least 100 higher and at least 200 ms have passed since the last accepted snapshot. Up to 64 clients are tracked; a new one evicts an entry with no count in progress or not updated for 1 s, and if none can be evicted (all cars racing) it is served fail-safe: STOP on its first RUNNING snapshot without the line. Fields out of range (`sensor_count` > 5, `line_position` outside -1000..=1000, `speed` > 1000) get `422`.
+
+CarState (device to agent):
+
+```json
+{"version":1,"seq":42,"line_position":-250,"sensors":[0,120,900,40,0],"sensor_count":5,"speed":600,"battery_mv":3900,"state":"running"}
+```
+
+Command (agent to device):
+
+```json
+{"seq":42,"speed":700,"flags":0}
+```
+
+`battery_mv` of 0 means unknown. `state` is `idle`, `running` or `stopped`.
+
+## Agent link
+
+The Decision API binds to `DECISION_API_ADDR` (default `127.0.0.1:8080`, loopback only). For the car to reach it over WiFi, set `DECISION_API_ADDR=0.0.0.0:8080`. The API has no authentication: expose it only on a trusted LAN.
+
+The Milestone 4 WiFi client is not implemented yet. `LocalStubAgent` echoes the state `seq` and returns speed 300/1000, so Milestones 1 and 2 run without WiFi. With it the car drives at 300 whenever RUNNING, even with no line detected: bench use only.
 
 ## Open questions
 
 - [ ] Blocking loop vs Embassy async runtime.
-- [ ] JSON vs compact binary protocol for the API payload.
+- [ ] Compact binary protocol instead of JSON, if payload size matters.
 - [ ] OTA update strategy for field firmware updates.

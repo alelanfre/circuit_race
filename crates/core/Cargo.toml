@@ -1,0 +1,22 @@
+[package]
+name = "circuit-race-core"
+description = "Hardware-independent control logic for the Circuit Race car (no_std, zero heap)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "circuit_race_core"
+
+[features]
+default = []
+# Enables `serde/std` for host users (decision-api). The firmware never enables it.
+std = ["serde/std"]
+
+[dependencies]
+serde = { version = "1", default-features = false, features = ["derive"] }
+serde-json-core = { version = "0.6", default-features = false }
+
+[dev-dependencies]
+serde_json = "1"

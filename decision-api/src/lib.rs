@@ -1,0 +1,309 @@
+//! Decision API: receives a [`CarState`] and returns a [`Command`].
+//!
+//! Routes:
+//! - `POST /v1/decide`: body `CarState` JSON, response `Command` JSON.
+//! - `GET /health`: liveness probe, returns `ok`.
+//!
+//! Status codes:
+//! - `200`: decision returned.
+//! - `400`: `version` differs from [`PROTOCOL_VERSION`] (plain-text body), or
+//!   a JSON syntax error reported by axum's `Json` extractor.
+//! - `404`: unknown path.
+//! - `405`: wrong HTTP method for a known path.
+//! - `413`: request body larger than [`MAX_BODY_BYTES`].
+//! - `415`: missing or non-JSON `content-type`.
+//! - `422`: valid JSON that does not match the `CarState` shape, or a field
+//!   out of range (`sensor_count` > `MAX_SENSORS`, `line_position` outside
+//!   -1000..=1000, `speed` > 1000).
+//!
+//! Version rule: the car and the API must speak the same protocol version.
+//! A request whose `version` is not exactly [`PROTOCOL_VERSION`] is rejected
+//! rather than guessed at, so a firmware/API mismatch is loud, not silent.
+//! A mismatch is logged as a warning at most once per
+//! `VERSION_WARN_INTERVAL` (others at debug level), so cars sending 20
+//! requests per second do not flood the log.
+//!
+//! Line-lost streak: the router keeps one counter of consecutive RUNNING
+//! snapshots without the line per client IP address (one car per IP), reset
+//! when the line is seen or the car is not RUNNING. The server must be run
+//! with `into_make_service_with_connect_info::<SocketAddr>()` (see main.rs);
+//! without it every client shares one counter. See [`policy::LOST_LINE_STOP_AFTER`].
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::{
+    extract::{ConnectInfo, DefaultBodyLimit, State},
+    http::Extensions,
+    http::StatusCode,
+    routing::get,
+    routing::post,
+    Json, Router,
+};
+use circuit_race_core::line::{POSITION_MAX, POSITION_MIN};
+use circuit_race_core::motor::SPEED_MAX;
+use circuit_race_core::protocol::{
+    CarState, Command, RunState, MAX_SENSORS, MAX_STATE_JSON_LEN, PROTOCOL_VERSION,
+};
+
+pub mod policy;
+
+/// Maximum accepted request body, in bytes. The car never sends more than
+/// `MAX_STATE_JSON_LEN` (256) bytes; 1024 is 4x headroom for formatting
+/// differences while still rejecting abusive payloads.
+const MAX_BODY_BYTES: usize = 1024;
+
+// Compile-time guard: the largest state the car can send must always fit.
+const _: () = assert!(MAX_STATE_JSON_LEN <= MAX_BODY_BYTES);
+
+/// Minimum time between two version-mismatch warnings (others go to debug).
+const VERSION_WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// When the last version-mismatch warning was logged.
+static LAST_VERSION_WARN: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// `true` if a version-mismatch warning may be logged now (rate limit).
+fn version_warn_due() -> bool {
+    let mut last = LAST_VERSION_WARN.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if last.is_some_and(|t| now.duration_since(t) < VERSION_WARN_INTERVAL) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+/// Line-lost streak, the seq of the last snapshot that changed it and when.
+#[derive(Debug)]
+struct LostStreak {
+    count: u16,
+    last_seq: Option<u32>,
+    updated: Instant,
+}
+
+impl LostStreak {
+    fn new(now: Instant) -> Self {
+        Self {
+            count: 0,
+            last_seq: None,
+            updated: now,
+        }
+    }
+}
+
+/// An older non-RUNNING snapshot arriving this long after the last accepted
+/// one means the car rebooted (seq restarts at 0); a boot plus the IR sweep
+/// takes well over a second. Within it, it is a late retry and is ignored.
+const REBOOT_GAP: Duration = Duration::from_secs(1);
+
+/// A non-RUNNING snapshot with a seq below this, while the last accepted seq
+/// is at least this much higher, is a rebooted car (seq restarts at 0 at
+/// boot; 100 snapshots = 5 s) even if it comes back within [`REBOOT_GAP`].
+const REBOOT_SEQ_WINDOW: u32 = 100;
+
+/// Minimum silence before a restarted seq counts as a reboot. A racing car
+/// updates every 50 ms, so a late retry arrives with a recent `updated`; a
+/// reboot (panic or hardware watchdog) leaves at least ~300 ms of silence.
+const REBOOT_MIN_SILENCE: Duration = Duration::from_millis(200);
+
+/// Line-lost streaks per client IP (`None` = client address unknown).
+type Streaks = HashMap<Option<IpAddr>, LostStreak>;
+
+/// Bound on tracked clients: a LAN with a few cars never gets near it. Past
+/// it a new client evicts an entry with no streak in progress or one not
+/// updated for [`REBOOT_GAP`] (a client that went away), idle ones first.
+/// Entries of cars still racing are never evicted: if nothing is evictable
+/// the new client is served fail-safe (STOP as soon as the line is lost).
+const MAX_TRACKED_CLIENTS: usize = 64;
+
+/// Build the HTTP router. Each router has its own line-lost streak counters.
+pub fn app() -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/decide", post(decide))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .with_state(Arc::new(Mutex::new(Streaks::new())))
+}
+
+/// `true` if every field is inside the range the car can produce.
+fn in_range(state: &CarState) -> bool {
+    usize::from(state.sensor_count) <= MAX_SENSORS
+        && state
+            .line_position
+            .is_none_or(|p| (POSITION_MIN..=POSITION_MAX).contains(&p))
+        && state.speed <= SPEED_MAX
+}
+
+/// Apply one snapshot, received at `now`, to `lost` and return the streak to
+/// decide with.
+///
+/// Only snapshots newer than the last accepted one count (serial arithmetic,
+/// as on the car): retries and late out-of-order snapshots leave the streak
+/// unchanged. A newer RUNNING snapshot without the line adds one, any other
+/// newer snapshot resets it. Exception: an older non-RUNNING snapshot more
+/// than [`REBOOT_GAP`] after the last accepted one, or with a seq that has
+/// clearly restarted (see [`REBOOT_SEQ_WINDOW`]), is a rebooted car and
+/// resets the streak and the seq baseline.
+fn update_streak(lost: &mut LostStreak, state: &CarState, now: Instant) -> u16 {
+    let newer = lost
+        .last_seq
+        .is_none_or(|last| (1..=u32::MAX / 2).contains(&state.seq.wrapping_sub(last)));
+    let silence = now.saturating_duration_since(lost.updated);
+    let restarted_seq = silence >= REBOOT_MIN_SILENCE
+        && lost.last_seq.is_some_and(|last| {
+            state.seq < REBOOT_SEQ_WINDOW && last >= state.seq.saturating_add(REBOOT_SEQ_WINDOW)
+        });
+    let rebooted = state.state != RunState::Running && (restarted_seq || silence >= REBOOT_GAP);
+    if !newer && !rebooted {
+        return lost.count;
+    }
+    lost.count = if state.state == RunState::Running && state.line_position.is_none() {
+        lost.count.saturating_add(1)
+    } else {
+        0
+    };
+    lost.last_seq = Some(state.seq);
+    lost.updated = now;
+    lost.count
+}
+
+async fn health() -> &'static str {
+    "ok"
+}
+
+async fn decide(
+    State(streaks): State<Arc<Mutex<Streaks>>>,
+    extensions: Extensions,
+    Json(state): Json<CarState>,
+) -> Result<Json<Command>, (StatusCode, &'static str)> {
+    if state.version != PROTOCOL_VERSION {
+        if version_warn_due() {
+            tracing::warn!(
+                version = state.version,
+                expected = PROTOCOL_VERSION,
+                "unsupported protocol version (repeats within 60 s logged at debug)"
+            );
+        } else {
+            tracing::debug!(version = state.version, "unsupported protocol version");
+        }
+        return Err((StatusCode::BAD_REQUEST, "unsupported protocol version"));
+    }
+    if !in_range(&state) {
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, "field out of range"));
+    }
+    let streak = {
+        let client = extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(addr)| addr.ip());
+        // A poisoned lock only means another request panicked; the counters
+        // are still plain numbers, so keep using them.
+        let mut streaks = streaks.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if streaks.len() >= MAX_TRACKED_CLIENTS && !streaks.contains_key(&client) {
+            let evictable = streaks
+                .iter()
+                .filter(|(_, s)| {
+                    s.count == 0 || now.saturating_duration_since(s.updated) >= REBOOT_GAP
+                })
+                .min_by_key(|(_, s)| (s.count > 0, s.updated))
+                .map(|(k, _)| *k);
+            if let Some(key) = evictable {
+                streaks.remove(&key);
+            }
+        }
+        if streaks.len() < MAX_TRACKED_CLIENTS || streaks.contains_key(&client) {
+            let lost = streaks
+                .entry(client)
+                .or_insert_with(|| LostStreak::new(now));
+            update_streak(lost, &state, now)
+        } else if state.state == RunState::Running && state.line_position.is_none() {
+            // Untracked (table full of racing cars): fail safe, stop at once.
+            policy::LOST_LINE_STOP_AFTER
+        } else {
+            0
+        }
+    };
+    let cmd = policy::decide(&state, streak);
+    tracing::debug!(
+        seq = state.seq,
+        line_position = ?state.line_position,
+        speed = cmd.speed,
+        "decision"
+    );
+    Ok(Json(cmd))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn running(seq: u32) -> CarState {
+        CarState {
+            seq,
+            line_position: None,
+            state: RunState::Running,
+            ..CarState::default()
+        }
+    }
+
+    fn idle(seq: u32) -> CarState {
+        CarState {
+            seq,
+            ..CarState::default()
+        }
+    }
+
+    #[test]
+    fn late_older_snapshot_does_not_advance_streak() {
+        let t = Instant::now();
+        let mut lost = LostStreak::new(t);
+        assert_eq!(update_streak(&mut lost, &running(10), t), 1);
+        assert_eq!(update_streak(&mut lost, &running(11), t), 2);
+        assert_eq!(update_streak(&mut lost, &running(10), t), 2);
+        assert_eq!(update_streak(&mut lost, &running(12), t), 3);
+    }
+
+    #[test]
+    fn late_idle_retry_does_not_reset_running_streak() {
+        let t = Instant::now();
+        let mut lost = LostStreak::new(t);
+        update_streak(&mut lost, &idle(9), t);
+        update_streak(&mut lost, &running(10), t);
+        update_streak(&mut lost, &running(11), t);
+        let soon = t + Duration::from_millis(100);
+        assert_eq!(update_streak(&mut lost, &idle(9), soon), 2);
+        assert_eq!(update_streak(&mut lost, &running(12), soon), 3);
+    }
+
+    #[test]
+    fn quick_reboot_is_detected_by_restarted_seq() {
+        let t = Instant::now();
+        let mut lost = LostStreak::new(t);
+        update_streak(&mut lost, &running(5000), t);
+        let soon = t + Duration::from_millis(300);
+        assert_eq!(update_streak(&mut lost, &idle(0), soon), 0);
+        assert_eq!(update_streak(&mut lost, &running(1), soon), 1);
+    }
+
+    #[test]
+    fn very_late_early_idle_retry_is_not_a_reboot() {
+        let t = Instant::now();
+        let mut lost = LostStreak::new(t);
+        update_streak(&mut lost, &running(199), t);
+        update_streak(&mut lost, &running(200), t);
+        let soon = t + Duration::from_millis(50);
+        assert_eq!(update_streak(&mut lost, &idle(50), soon), 2);
+    }
+
+    #[test]
+    fn idle_snapshot_resets_seq_baseline_after_reboot() {
+        let t = Instant::now();
+        let mut lost = LostStreak::new(t);
+        update_streak(&mut lost, &running(500), t);
+        let later = t + REBOOT_GAP;
+        assert_eq!(update_streak(&mut lost, &idle(0), later), 0);
+        assert_eq!(update_streak(&mut lost, &running(1), later), 1);
+    }
+}

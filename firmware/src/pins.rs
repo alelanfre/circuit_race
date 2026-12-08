@@ -1,0 +1,199 @@
+//! Single source of truth for the ESP32-S3 pin assignment.
+//!
+//! Every pin used by the firmware is taken from `Peripherals` here and nowhere
+//! else. See `pins.md` at the repo root for the wiring table.
+//!
+//! ESP32-S3 constraints honored:
+//! - Strapping pins GPIO0/3/45/46: not used.
+//! - USB D-/D+ GPIO19/20: not used.
+//! - Flash / PSRAM GPIO26-37: not used.
+//! - UART0 GPIO43/44 (CP210x bridge, logs + flashing): not used.
+//! - JTAG GPIO39-42: not used.
+//! - GPIO8 (SDA) / GPIO9 (SCL): reserved for the SSD1306 OLED (DISPLAY.md).
+//! - IR sensors on ADC1 (GPIO1-10) only: ADC2 cannot be read while WiFi runs.
+//! - GPIO48: onboard WS2812 RGB LED (reserved, not driven in v0).
+
+use esp_hal::peripherals::{
+    Peripherals, ADC1, GPIO11, GPIO12, GPIO13, GPIO4, GPIO5, GPIO6, LEDC, TIMG0,
+};
+
+/// GPIO number of the DRV8833 AIN1 input: LEDC PWM sets motor speed.
+/// Plain digital pin (ADC2 range, digital use only), no boot function.
+pub const MOTOR_PWM_GPIO: u8 = 11;
+
+/// GPIO number of the DRV8833 AIN2 input: held LOW for forward-only drive
+/// (AIN1 = PWM, AIN2 = 0 -> forward / coast). The DRV8833 has internal
+/// pull-downs on its inputs, so the motor stays off while the ESP32 resets.
+pub const MOTOR_DIR_GPIO: u8 = 12;
+
+/// GPIO number of the START/STOP button: pin-to-ground, internal pull-up,
+/// active low.
+pub const BUTTON_GPIO: u8 = 13;
+
+/// GPIO numbers of the IR line sensors, left to right (ADC1 channels 3, 4, 5).
+/// v0 fits 3 sensors. For the 5-sensor bumper add GPIO1 (ADC1_CH0, far left)
+/// and GPIO2 (ADC1_CH1, far right).
+pub const IR_GPIOS: [u8; IR_SENSOR_COUNT] = [4, 5, 6];
+
+/// Number of IR sensors fitted in v0 (HARDWARE.md: start with 3).
+pub const IR_SENSOR_COUNT: usize = 3;
+
+/// GPIO reserved for logic-battery sense (ADC1_CH6) through a 2:1 divider.
+/// Not read yet: see [`BATTERY_SENSE_FITTED`].
+pub const BATTERY_SENSE_GPIO: u8 = 7;
+
+/// `false` until the battery divider is wired: a floating ADC pin would read
+/// garbage and could trigger a false brownout stop.
+pub const BATTERY_SENSE_FITTED: bool = false;
+
+/// I2C SDA for the future SSD1306 OLED (reserved, unused in v0).
+pub const OLED_SDA_GPIO: u8 = 8;
+
+/// I2C SCL for the future SSD1306 OLED (reserved, unused in v0).
+pub const OLED_SCL_GPIO: u8 = 9;
+
+/// Onboard WS2812 RGB status LED (reserved, unused in v0).
+pub const STATUS_LED_GPIO: u8 = 48;
+
+/// Peripherals owned by the application, already assigned to their role.
+pub struct BoardPins {
+    /// LEDC peripheral (motor PWM).
+    pub ledc: LEDC<'static>,
+    /// ADC1 peripheral (IR sensors).
+    pub adc1: ADC1<'static>,
+    /// Timer group 0: its MWDT is the hardware motor-safety watchdog.
+    /// (On the ESP32-S3 esp-hal keeps time with SYSTIMER, not TIMG0.)
+    pub timg0: TIMG0<'static>,
+    /// DRV8833 AIN1 (PWM), GPIO11.
+    pub motor_pwm: GPIO11<'static>,
+    /// DRV8833 AIN2 (held low), GPIO12.
+    pub motor_dir: GPIO12<'static>,
+    /// START/STOP button, GPIO13.
+    pub button: GPIO13<'static>,
+    /// Left IR sensor, GPIO4 / ADC1_CH3.
+    pub ir_left: GPIO4<'static>,
+    /// Center IR sensor, GPIO5 / ADC1_CH4.
+    pub ir_center: GPIO5<'static>,
+    /// Right IR sensor, GPIO6 / ADC1_CH5.
+    pub ir_right: GPIO6<'static>,
+}
+
+impl BoardPins {
+    /// Move the used peripherals out of `p`. The constants above must match
+    /// the field types here.
+    pub fn take(p: Peripherals) -> Self {
+        Self {
+            ledc: p.LEDC,
+            adc1: p.ADC1,
+            timg0: p.TIMG0,
+            motor_pwm: p.GPIO11,
+            motor_dir: p.GPIO12,
+            button: p.GPIO13,
+            ir_left: p.GPIO4,
+            ir_center: p.GPIO5,
+            ir_right: p.GPIO6,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compile-time pin checks. A bad pin assignment fails the build, not the bench.
+// ---------------------------------------------------------------------------
+
+/// Number of pins the application uses or reserves: 7 fixed pins plus the IR set.
+const USED_PIN_COUNT: usize = 7 + IR_SENSOR_COUNT;
+
+/// Every pin the application uses or reserves, in one flat list.
+const USED_PINS: [u8; USED_PIN_COUNT] = {
+    let mut out = [0u8; USED_PIN_COUNT];
+    out[0] = MOTOR_PWM_GPIO;
+    out[1] = MOTOR_DIR_GPIO;
+    out[2] = BUTTON_GPIO;
+    out[3] = BATTERY_SENSE_GPIO;
+    out[4] = OLED_SDA_GPIO;
+    out[5] = OLED_SCL_GPIO;
+    out[6] = STATUS_LED_GPIO;
+    let mut i = 0;
+    while i < IR_SENSOR_COUNT {
+        out[7 + i] = IR_GPIOS[i];
+        i += 1;
+    }
+    out
+};
+
+/// `true` when no two entries of `pins` share the same GPIO number.
+const fn all_distinct(pins: &[u8]) -> bool {
+    let mut i = 0;
+    while i < pins.len() {
+        let mut j = i + 1;
+        while j < pins.len() {
+            if pins[i] == pins[j] {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `true` when every entry of `pins` is in the ADC1 range GPIO1..=10.
+/// ADC1 is the only ADC usable with WiFi running (ADC2 conflicts with it).
+const fn all_adc1(pins: &[u8]) -> bool {
+    let mut i = 0;
+    while i < pins.len() {
+        if pins[i] < 1 || pins[i] > 10 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `true` when `pin` is a strapping, USB, flash/PSRAM, JTAG or UART0 pin
+/// that must not be used for the application.
+const fn is_avoided(pin: u8) -> bool {
+    matches!(
+        pin,
+        0 | 3        // strapping pins (boot mode)
+        | 45 | 46    // strapping pins (VDD_SPI voltage, ROM messages)
+        | 19 | 20    // USB D-, D+
+        | 26..=37    // internal SPI flash and PSRAM
+        | 39..=42    // JTAG
+        | 43 | 44    // UART0 (CP210x bridge, logs and flashing)
+    )
+}
+
+/// `true` when no entry of `pins` is an avoided pin.
+const fn none_avoided(pins: &[u8]) -> bool {
+    let mut i = 0;
+    while i < pins.len() {
+        if is_avoided(pins[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Every used or reserved pin is a different GPIO.
+const _: () = assert!(all_distinct(&USED_PINS), "two pins share one GPIO");
+// IR sensors and battery sense sit on ADC1 (GPIO1..=10).
+const _: () = assert!(
+    all_adc1(&IR_GPIOS),
+    "IR sensor pin is not on ADC1 (GPIO1..=10)"
+);
+const _: () = assert!(
+    all_adc1(&[BATTERY_SENSE_GPIO]),
+    "battery sense pin is not on ADC1 (GPIO1..=10)"
+);
+// No used pin is a strapping, USB, flash, JTAG or UART0 pin.
+const _: () = assert!(
+    none_avoided(&USED_PINS),
+    "a used pin is in an avoided ESP32-S3 pin set"
+);
+// The line module can hold at least as many sensors as are fitted.
+const _: () = assert!(
+    IR_SENSOR_COUNT <= circuit_race_core::line::MAX_SENSORS,
+    "IR_SENSOR_COUNT exceeds circuit_race_core::line::MAX_SENSORS"
+);

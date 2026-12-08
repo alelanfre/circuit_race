@@ -1,0 +1,218 @@
+//! esp-hal implementations of the `circuit_race_core::traits` hardware traits.
+
+use circuit_race_core::traits::{BatteryMonitor, Clock, InputPin, LineSensor, MotorOutput};
+use esp_hal::analog::adc::{Adc, AdcConfig, AdcPin, Attenuation};
+use esp_hal::gpio::{DriveMode, Input, InputConfig, Level, Output, OutputConfig, Pull};
+use esp_hal::ledc::channel::{self, ChannelHW, ChannelIFace};
+use esp_hal::ledc::timer::{self, TimerIFace};
+use esp_hal::ledc::{LSGlobalClkSource, Ledc, LowSpeed};
+use esp_hal::peripherals::{ADC1, GPIO11, GPIO12, GPIO13, GPIO4, GPIO5, GPIO6};
+use esp_hal::time::{Instant, Rate};
+use esp_hal::Blocking;
+
+use crate::pins::IR_SENSOR_COUNT;
+
+/// Motor PWM frequency: 20 kHz is above hearing and well inside the
+/// DRV8833's 250 kHz limit.
+pub const MOTOR_PWM_KHZ: u32 = 20;
+
+/// LEDC duty resolution: 10 bits -> 0..=1023.
+///
+/// Divider check (esp-hal 1.2.0, `ledc/timer.rs`, `Timer::configure`): the
+/// divisor is Q10.8 fixed point, `(src_freq << 8) / freq / 2^bits`. With the
+/// 80 MHz APB clock: (80_000_000 << 8) / 20_000 / 1024 = 1000 (real value
+/// 3.906). The runtime check requires 256..=0x3FFFF (LEDC_TIMER_DIV_NUM_MAX),
+/// so 1000 passes (256 would be a divider of exactly 1.0).
+pub const MOTOR_DUTY_BITS: u32 = 10;
+
+/// Largest duty value for [`MOTOR_DUTY_BITS`] (2^10 - 1).
+pub const MOTOR_DUTY_MAX: u16 = (1 << MOTOR_DUTY_BITS) - 1;
+
+/// Maximum raw reading of the ESP32-S3 ADC1 (12-bit converter: 2^12 - 1).
+pub const ADC_RAW_MAX: u16 = 4095;
+
+/// Polarity of the IR sensor modules. UNVERIFIED until bench test:
+/// HARDWARE.md only says "TCRT5000-class" and does not give the module or its
+/// output polarity. The core expects the raw value to RISE over the dark line.
+/// Set this to `true` if the raw value DROPS over the black line; the reading
+/// is then flipped to `ADC_RAW_MAX - raw`.
+pub const IR_INVERT_RAW: bool = false;
+
+/// Apply the polarity convention to one raw ADC sample (clamped to 12 bit).
+const fn oriented(raw: u16, invert: bool) -> u16 {
+    let raw = if raw > ADC_RAW_MAX { ADC_RAW_MAX } else { raw };
+    if invert {
+        ADC_RAW_MAX - raw
+    } else {
+        raw
+    }
+}
+
+/// Monotonic clock from the esp-hal system timer.
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> u64 {
+        Instant::now().duration_since_epoch().as_millis()
+    }
+}
+
+/// DRV8833 channel A: AIN1 = LEDC PWM, AIN2 = constant LOW (forward only).
+pub struct LedcMotor<'a> {
+    channel: channel::Channel<'a, LowSpeed>,
+    _dir: Output<'a>,
+}
+
+/// Errors while configuring the motor PWM.
+#[derive(Debug)]
+pub enum MotorInitError {
+    /// LEDC timer rejected the frequency / resolution.
+    Timer(timer::Error),
+    /// LEDC channel configuration failed.
+    Channel(channel::Error),
+}
+
+impl core::fmt::Display for MotorInitError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Timer(e) => write!(f, "LEDC timer: {e:?}"),
+            Self::Channel(e) => write!(f, "LEDC channel: {e:?}"),
+        }
+    }
+}
+
+/// Configure LEDC timer 0 for the motor. Must outlive the motor channel.
+pub fn motor_timer<'a>(ledc: &mut Ledc<'a>) -> Result<timer::Timer<'a, LowSpeed>, MotorInitError> {
+    ledc.set_global_slow_clock(LSGlobalClkSource::APBClk);
+    let mut t = ledc.timer::<LowSpeed>(timer::Number::Timer0);
+    t.configure(timer::config::Config {
+        duty: timer::config::Duty::Duty10Bit,
+        clock_source: timer::LSClockSource::APBClk,
+        frequency: Rate::from_khz(MOTOR_PWM_KHZ),
+    })
+    .map_err(MotorInitError::Timer)?;
+    Ok(t)
+}
+
+impl<'a> LedcMotor<'a> {
+    /// Create the motor output with duty 0 (motor off).
+    pub fn new(
+        ledc: &Ledc<'a>,
+        timer: &'a timer::Timer<'a, LowSpeed>,
+        pwm_pin: GPIO11<'a>,
+        dir_pin: GPIO12<'a>,
+    ) -> Result<Self, MotorInitError> {
+        let dir = Output::new(dir_pin, Level::Low, OutputConfig::default());
+        let mut ch = ledc.channel(channel::Number::Channel0, pwm_pin);
+        ch.configure(channel::config::Config {
+            timer,
+            duty_pct: 0,
+            drive_mode: DriveMode::PushPull,
+        })
+        .map_err(MotorInitError::Channel)?;
+        Ok(Self {
+            channel: ch,
+            _dir: dir,
+        })
+    }
+}
+
+impl MotorOutput for LedcMotor<'_> {
+    fn max_duty(&self) -> u16 {
+        MOTOR_DUTY_MAX
+    }
+
+    fn set_duty(&mut self, duty: u16) {
+        // Verified in esp-hal 1.2.0: `ChannelHW::set_duty_hw` (ledc/channel.rs)
+        // writes the duty register (value << 4, as the LEDC duty has 4
+        // fractional bits), then calls `start_duty_without_fading` (sets
+        // duty_start) and `update_channel` (sets para_up on low-speed
+        // channels, ledc/low_level/v1.rs). So the new duty is latched at the
+        // next PWM period at full 10-bit resolution.
+        self.channel
+            .set_duty_hw(u32::from(duty.min(MOTOR_DUTY_MAX)));
+    }
+}
+
+/// START/STOP button with internal pull-up (pressed = LOW).
+pub struct Button<'a> {
+    pin: Input<'a>,
+}
+
+impl<'a> Button<'a> {
+    /// Configure the button pin with the internal pull-up.
+    pub fn new(pin: GPIO13<'a>) -> Self {
+        Self {
+            pin: Input::new(pin, InputConfig::default().with_pull(Pull::Up)),
+        }
+    }
+}
+
+impl InputPin for Button<'_> {
+    fn is_low(&mut self) -> bool {
+        self.pin.is_low()
+    }
+}
+
+/// Three TCRT5000-class IR sensors on ADC1, 11 dB attenuation (~0-3.1 V).
+pub struct IrArray<'a> {
+    adc: Adc<'a, ADC1<'a>, Blocking>,
+    left: AdcPin<GPIO4<'a>, ADC1<'a>>,
+    center: AdcPin<GPIO5<'a>, ADC1<'a>>,
+    right: AdcPin<GPIO6<'a>, ADC1<'a>>,
+}
+
+impl<'a> IrArray<'a> {
+    /// Configure ADC1 and the three sensor pins.
+    pub fn new(adc1: ADC1<'a>, left: GPIO4<'a>, center: GPIO5<'a>, right: GPIO6<'a>) -> Self {
+        let mut cfg = AdcConfig::new();
+        let left = cfg.enable_pin(left, Attenuation::_11dB);
+        let center = cfg.enable_pin(center, Attenuation::_11dB);
+        let right = cfg.enable_pin(right, Attenuation::_11dB);
+        Self {
+            adc: Adc::new(adc1, cfg),
+            left,
+            center,
+            right,
+        }
+    }
+}
+
+impl LineSensor for IrArray<'_> {
+    fn sensor_count(&self) -> usize {
+        IR_SENSOR_COUNT
+    }
+
+    fn read_raw(&mut self, out: &mut [u16]) -> usize {
+        // `Adc::read_blocking` (analog/adc/xtensa.rs) returns u16 in 0..=4095
+        // (12 bit, no calibration scheme enabled). It polls the done flag of a
+        // hardware conversion that always completes, so it cannot hang.
+        let values = [
+            oriented(self.adc.read_blocking(&mut self.left), IR_INVERT_RAW),
+            oriented(self.adc.read_blocking(&mut self.center), IR_INVERT_RAW),
+            oriented(self.adc.read_blocking(&mut self.right), IR_INVERT_RAW),
+        ];
+        let n = values.len().min(out.len());
+        out[..n].copy_from_slice(&values[..n]);
+        n
+    }
+}
+
+/// Battery monitor placeholder until the divider on GPIO7 is fitted
+/// (see `pins::BATTERY_SENSE_FITTED`). Always reports "not measured".
+pub struct NoBattery;
+
+impl BatteryMonitor for NoBattery {
+    fn read_mv(&mut self) -> Option<u16> {
+        None
+    }
+}
+
+// Compile-time checks of `oriented` (firmware/ has no test harness: it builds
+// only for xtensa-esp32s3-none-elf with `test = false`). A wrong clamp or
+// inversion fails the firmware build.
+const _: () = assert!(oriented(1000, false) == 1000);
+const _: () = assert!(oriented(1000, true) == ADC_RAW_MAX - 1000);
+const _: () = assert!(oriented(0, true) == ADC_RAW_MAX);
+const _: () = assert!(oriented(5000, true) == 0);
+const _: () = assert!(oriented(5000, false) == ADC_RAW_MAX);

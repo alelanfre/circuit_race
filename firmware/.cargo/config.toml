@@ -1,0 +1,22 @@
+[target.xtensa-esp32s3-none-elf]
+# `cargo run --release` flashes over the CP210x bridge (UART0) and opens the monitor.
+runner = "espflash flash --monitor"
+rustflags = [
+  # esp-hal linker script bundle (memory map, sections, vectors).
+  "-C", "link-arg=-Tlinkall.x",
+  # Required by xtensa-lx-rt: no C runtime start files.
+  "-C", "link-arg=-nostartfiles",
+  # The ESP32-S3 IRAM segment is legitimately RWX; silence the GNU ld warning.
+  "-C", "link-arg=-Wl,--no-warn-rwx-segments",
+]
+
+[build]
+target = "xtensa-esp32s3-none-elf"
+
+[env]
+# esp-hal / esp-println log level filter at compile time.
+ESP_LOG = "info"
+
+[unstable]
+# The Xtensa targets ship without a prebuilt core library.
+build-std = ["core"]

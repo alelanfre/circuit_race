@@ -1,0 +1,94 @@
+name: CI
+
+# Push only on main: feature branches are covered by their pull request, so
+# each commit runs once (two runs doubled the GitHub API calls made by espup).
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Read-only token: CI only builds and tests, it never publishes or deploys.
+permissions:
+  contents: read
+
+# One run per ref; a newer push cancels the older in-flight run.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  host:
+    name: Host (fmt, clippy, test, no_std guard)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          # Bare-metal target used only for the no_std guard below.
+          targets: thumbv7em-none-eabihf
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      # --locked enforces the committed root Cargo.lock.
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      # Host `cargo test --workspace` enables core's `std` feature through
+      # decision-api, so only a bare-metal target proves the crate is truly no_std.
+      - name: no_std guard (core on bare-metal target)
+        run: cargo build -p circuit-race-core --target thumbv7em-none-eabihf --locked
+
+  firmware:
+    name: Firmware (ESP32-S3 build)
+    runs-on: ubuntu-latest
+    steps:
+      # Full checkout required: firmware depends on crates/core by path, and core
+      # inherits version/edition/license from the root Cargo.toml.
+      - uses: actions/checkout@v4
+
+      - uses: esp-rs/xtensa-toolchain@v1.6
+        env:
+          # espup queries the GitHub API for the toolchain release; without a
+          # token the anonymous rate limit (60/h per runner IP) can fail the job.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          default: true
+          buildtargets: esp32s3
+          ldproxy: false
+          # Pinned on purpose: newer esp-hal/esp-println/esp-backtrace/
+          # esp-bootloader-esp-idf need a newer rustc than this. Bump this version
+          # together with those four crates in firmware/Cargo.toml, never alone.
+          version: "1.97.0.0"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: firmware -> target
+
+      - name: Format check
+        working-directory: firmware
+        run: cargo fmt -- --check
+
+      - name: Clippy
+        working-directory: firmware
+        run: cargo clippy --release --locked -- -D warnings
+
+      - name: Build
+        working-directory: firmware
+        run: cargo build --release --locked
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: circuit-race-firmware
+          path: firmware/target/xtensa-esp32s3-none-elf/release/circuit-race-firmware
+          retention-days: 7
