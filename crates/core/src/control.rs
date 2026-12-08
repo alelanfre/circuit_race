@@ -4,11 +4,20 @@
 //! 1. Read button, IR sensors, battery and the agent command received since
 //!    the last cycle (if any) into [`ControlInputs`].
 //! 2. `let out = controller.step(&inputs);`
-//! 3. Apply `out.duty` to the motor.
+//! 3. Apply `out.duty` to the motor (the shaped speed, see below).
 //! 4. Send `out.car_state` to the agent.
 //!
 //! Precedence inside [`Controller::step`], highest first: brownout, physical
 //! button, agent STOP flag, watchdog expiry, agent speed.
+//!
+//! Throttle shaping ([`crate::throttle`]) runs after all of that, on the
+//! watchdog's speed: the applied speed rises by at most
+//! [`ThrottleConfig::accel_per_cycle`] per cycle (only on a cycle with a fresh
+//! accepted command; while the agent is silent it can only hold or drop),
+//! drops at once, and is reset to 0 in the same cycle as any cut (any state
+//! other than RUNNING after the steps above). The duty comes from the shaped
+//! speed through the minimum-duty mapping
+//! ([`crate::motor::speed_to_duty_min`]).
 //!
 //! Command sequencing: every [`Command`] must echo the `seq` of the
 //! [`CarState`] it answers. On START the controller records the car's own
@@ -24,10 +33,11 @@
 
 use crate::input_map::{InputEvent, InputMapper, DEBOUNCE_MS};
 use crate::line::{line_position, Calibration, MAX_SENSORS};
-use crate::motor::{clamp_speed, speed_to_duty};
+use crate::motor::{clamp_speed, speed_to_duty_min};
 use crate::protocol::{CarState, Command, WatchdogState, PROTOCOL_VERSION};
 use crate::start_refusal::RefusalReason;
 use crate::state::{RunState, StateEvent, StateMachine, StopReason};
+use crate::throttle::{Throttle, ThrottleConfig};
 use crate::watchdog::{SpeedWatchdog, WatchdogStatus, HOLD_CYCLES, RAMP_CYCLES};
 
 /// Control period in milliseconds (20 Hz decision rate, SOFTWARE.md).
@@ -61,6 +71,8 @@ pub struct ControllerConfig {
     /// Car identifier sent in every [`CarState`] (the firmware derives it
     /// from the chip MAC; 0 when unknown).
     pub car_id: u32,
+    /// Throttle shaping: acceleration limit and minimum effective duty.
+    pub throttle: ThrottleConfig,
 }
 
 impl ControllerConfig {
@@ -74,6 +86,7 @@ impl ControllerConfig {
             debounce_ms: DEBOUNCE_MS,
             brownout_mv: BROWNOUT_MV,
             car_id: 0,
+            throttle: ThrottleConfig::new(),
         }
     }
 }
@@ -98,7 +111,8 @@ pub struct ControlInputs<'a> {
 pub struct ControlOutput {
     /// Duty to apply to the motor (`0..=duty_max`).
     pub duty: u16,
-    /// Speed after the watchdog (`0..=1000`).
+    /// Speed actually applied this cycle (`0..=1000`): the watchdog's speed
+    /// after throttle shaping. `duty` is derived from it.
     pub speed: u16,
     /// Run state after this cycle.
     pub state: RunState,
@@ -124,6 +138,7 @@ pub struct Controller {
     input: InputMapper,
     sm: StateMachine,
     wd: SpeedWatchdog,
+    throttle: Throttle,
     calibration: Calibration,
     seq: u32,
     /// Car `seq` of the cycle in which the current RUNNING session started.
@@ -144,6 +159,7 @@ impl Controller {
             input: InputMapper::with_debounce(cfg.debounce_ms),
             sm: StateMachine::new(),
             wd,
+            throttle: Throttle::new(cfg.throttle.accel_per_cycle),
             calibration: Calibration::new(cfg.sensor_count),
             seq: 0,
             start_seq: 0,
@@ -237,6 +253,7 @@ impl Controller {
 
         // 3. Agent command + watchdog, only while running.
         let mut speed = 0;
+        let mut fresh_cmd = false;
         if self.sm.state() == RunState::Running {
             // Drop replies to snapshots from before START.
             let current = inputs.command.filter(|c| self.in_session(c.seq));
@@ -249,6 +266,7 @@ impl Controller {
                 if let Some(c) = fresh {
                     self.last_cmd_seq = c.seq;
                     self.has_cmd = true;
+                    fresh_cmd = true;
                 }
                 speed = self.wd.tick(fresh.map(|c| clamp_speed(c.speed)));
                 if self.wd.is_expired() {
@@ -257,6 +275,20 @@ impl Controller {
                 }
             }
         }
+
+        // 3b. Throttle shaping on the watchdog's speed. Any cut above (state
+        // not RUNNING) resets the shaper in this same cycle: applied speed 0
+        // now, and the next START ramps from 0. Acceleration only on a fresh
+        // accepted command; during a watchdog hold/ramp the applied speed can
+        // only hold or drop, so the watchdog ramp-down is never slowed.
+        let speed = if self.sm.state() != RunState::Running {
+            self.throttle.reset();
+            0
+        } else if fresh_cmd {
+            self.throttle.step(speed)
+        } else {
+            self.throttle.step_no_rise(speed)
+        };
 
         // 4. Sensors: calibrate while idle, then normalize and locate the line.
         if self.sm.state() == RunState::Idle {
@@ -296,7 +328,11 @@ impl Controller {
         self.seq = self.seq.wrapping_add(1);
 
         ControlOutput {
-            duty: speed_to_duty(speed, self.cfg.duty_max),
+            duty: speed_to_duty_min(
+                speed,
+                self.cfg.duty_max,
+                self.cfg.throttle.min_duty_permille,
+            ),
             speed,
             state: self.sm.state(),
             stop_reason: self.sm.stop_reason(),
@@ -333,7 +369,18 @@ impl Controller {
 mod tests {
     use super::*;
 
+    use crate::throttle::{ACCEL_PER_CYCLE, MIN_DUTY_PERMILLE};
+
     const DUTY_MAX: u16 = 1000;
+
+    /// Default config with the acceleration limit disabled (`accel 0`), so
+    /// tests about precedence, sequencing and the watchdog keep testing that
+    /// and not the ramp-up. Throttle tests use [`ControllerConfig::new`].
+    fn test_cfg(duty_max: u16, sensor_count: usize) -> ControllerConfig {
+        let mut cfg = ControllerConfig::new(duty_max, sensor_count);
+        cfg.throttle.accel_per_cycle = 0;
+        cfg
+    }
 
     /// Controller whose IR calibration is already valid (START is refused
     /// otherwise).
@@ -346,7 +393,7 @@ mod tests {
 
     #[test]
     fn car_state_v2_fields_track_the_controller() {
-        let mut cfg = ControllerConfig::new(DUTY_MAX, 3);
+        let mut cfg = test_cfg(DUTY_MAX, 3);
         cfg.car_id = 0xBEEF;
         let mut s = Sim::with(cfg);
         let out = s.step(false, GOOD_MV, None);
@@ -377,7 +424,7 @@ mod tests {
 
     #[test]
     fn no_line_reported_while_calibration_invalid() {
-        let mut c = Controller::new(ControllerConfig::new(DUTY_MAX, 3));
+        let mut c = Controller::new(test_cfg(DUTY_MAX, 3));
         // Only the left sensor sees a full span: the array is not calibrated.
         let mut i = inputs(0, false, None);
         i.raw_sensors = &[0, 500, 500];
@@ -391,7 +438,7 @@ mod tests {
 
     #[test]
     fn start_refused_while_calibration_invalid() {
-        let mut c = Controller::new(ControllerConfig::new(DUTY_MAX, 3));
+        let mut c = Controller::new(test_cfg(DUTY_MAX, 3));
         c.step(&inputs(0, false, None));
         c.step(&inputs(50, false, None));
         c.step(&inputs(100, true, None));
@@ -407,7 +454,7 @@ mod tests {
 
     #[test]
     fn start_refused_while_battery_low_reports_reason() {
-        let mut c = calibrated(ControllerConfig::new(DUTY_MAX, 3));
+        let mut c = calibrated(test_cfg(DUTY_MAX, 3));
         c.step(&inputs(0, false, None));
         c.step(&inputs(50, false, None));
         let mut i = inputs(100, true, None);
@@ -443,7 +490,7 @@ mod tests {
     }
 
     fn started() -> (Controller, u64) {
-        let mut c = calibrated(ControllerConfig::new(DUTY_MAX, 3));
+        let mut c = calibrated(test_cfg(DUTY_MAX, 3));
         c.step(&inputs(0, false, None));
         c.step(&inputs(50, false, None));
         c.step(&inputs(100, true, None));
@@ -461,7 +508,7 @@ mod tests {
 
     #[test]
     fn boots_idle_with_zero_duty() {
-        let mut c = calibrated(ControllerConfig::new(DUTY_MAX, 3));
+        let mut c = calibrated(test_cfg(DUTY_MAX, 3));
         let out = c.step(&inputs(0, false, cmd(1, 1000)));
         assert_eq!(out.state, RunState::Idle);
         assert_eq!(out.duty, 0);
@@ -538,7 +585,7 @@ mod tests {
 
     #[test]
     fn seq_increments() {
-        let mut c = calibrated(ControllerConfig::new(DUTY_MAX, 3));
+        let mut c = calibrated(test_cfg(DUTY_MAX, 3));
         let a = c.step(&inputs(0, false, None)).car_state.seq;
         let b = c.step(&inputs(50, false, None)).car_state.seq;
         assert_eq!(b, a + 1);
@@ -578,7 +625,7 @@ mod tests {
         }
 
         fn new() -> Self {
-            Self::with(ControllerConfig::new(DUTY_MAX, 3))
+            Self::with(test_cfg(DUTY_MAX, 3))
         }
 
         /// One step with an explicit (possibly absent) command.
@@ -691,7 +738,7 @@ mod tests {
     // (3) Clamping and zero speed.
     #[test]
     fn speed_above_max_is_clamped_to_full_duty() {
-        let mut s = Sim::with(ControllerConfig::new(1023, 3));
+        let mut s = Sim::with(test_cfg(1023, 3));
         s.press(GOOD_MV, None);
         let out = s.step(false, GOOD_MV, Some(5000));
         assert_eq!((out.speed, out.duty), (1000, 1023));
@@ -1102,11 +1149,14 @@ mod tests {
         assert_eq!(cfg.ramp_cycles, RAMP_CYCLES);
         assert_eq!(cfg.debounce_ms, DEBOUNCE_MS);
         assert_eq!(cfg.brownout_mv, BROWNOUT_MV);
+        assert_eq!(cfg.throttle, ThrottleConfig::new());
+        assert_eq!(cfg.throttle.accel_per_cycle, ACCEL_PER_CYCLE);
+        assert_eq!(cfg.throttle.min_duty_permille, MIN_DUTY_PERMILLE);
     }
 
     #[test]
     fn custom_hold_and_ramp_are_honoured() {
-        let mut cfg = ControllerConfig::new(DUTY_MAX, 3);
+        let mut cfg = test_cfg(DUTY_MAX, 3);
         cfg.hold_cycles = 2;
         cfg.ramp_cycles = 2;
         let mut s = Sim::with(cfg);
@@ -1121,7 +1171,7 @@ mod tests {
 
     #[test]
     fn custom_brownout_threshold_is_honoured() {
-        let mut cfg = ControllerConfig::new(DUTY_MAX, 3);
+        let mut cfg = test_cfg(DUTY_MAX, 3);
         cfg.brownout_mv = 3000;
         let mut s = Sim::with(cfg);
         s.press(Some(3100), None);
@@ -1133,7 +1183,7 @@ mod tests {
 
     #[test]
     fn custom_debounce_is_honoured() {
-        let mut cfg = ControllerConfig::new(DUTY_MAX, 3);
+        let mut cfg = test_cfg(DUTY_MAX, 3);
         cfg.debounce_ms = 100; // two control periods
         let mut s = Sim::with(cfg);
         for _ in 0..3 {
@@ -1145,5 +1195,192 @@ mod tests {
         assert_eq!(s.step(false, GOOD_MV, None).event, None); // high since t=300
         assert_eq!(s.step(false, GOOD_MV, None).event, None); // 50 ms < 100
         assert_eq!(s.step(false, GOOD_MV, None).event, Some(InputEvent::Start));
+    }
+
+    // (13) Throttle shaping (default config: accel 100/cycle, min duty 0).
+
+    /// Sim with the real default throttle, started (RUNNING, applied 0).
+    fn shaped_running() -> Sim {
+        let mut s = Sim::with(ControllerConfig::new(DUTY_MAX, 3));
+        let out = s.press(GOOD_MV, None);
+        assert_eq!(out.state, RunState::Running);
+        assert_eq!((out.speed, out.duty), (0, 0));
+        s
+    }
+
+    #[test]
+    fn throttle_ramps_0_to_1000_over_10_cycles() {
+        let mut s = shaped_running();
+        for k in 1..=10u16 {
+            let out = s.step(false, GOOD_MV, Some(1000));
+            assert_eq!(out.speed, 100 * k, "cycle {k}");
+            assert_eq!(out.car_state.speed, out.speed);
+            assert_eq!(out.duty, 100 * k);
+            assert_eq!(out.watchdog, WatchdogStatus::Fresh);
+        }
+        let out = s.step(false, GOOD_MV, Some(1000));
+        assert_eq!((out.speed, out.duty), (1000, 1000));
+    }
+
+    #[test]
+    fn throttle_decelerates_at_once() {
+        let mut s = shaped_running();
+        for _ in 0..10 {
+            s.step(false, GOOD_MV, Some(1000));
+        }
+        assert_eq!(s.step(false, GOOD_MV, Some(200)).speed, 200);
+        assert_eq!(s.step(false, GOOD_MV, Some(0)).speed, 0);
+        assert_eq!(s.step(false, GOOD_MV, Some(1000)).speed, 100);
+    }
+
+    #[test]
+    fn button_stop_mid_ramp_cuts_in_the_same_step() {
+        let mut s = shaped_running();
+        for _ in 0..4 {
+            s.step(false, GOOD_MV, Some(1000));
+        }
+        let out = s.step(true, GOOD_MV, Some(1000));
+        assert_eq!(out.event, Some(InputEvent::Stop));
+        assert_eq!((out.state, out.speed, out.duty), (RunState::Stopped, 0, 0));
+        assert_eq!(out.car_state.speed, 0);
+    }
+
+    #[test]
+    fn agent_stop_mid_ramp_cuts_in_the_same_step() {
+        let mut s = shaped_running();
+        for _ in 0..3 {
+            s.step(false, GOOD_MV, Some(1000));
+        }
+        let seq = s.last_car_seq;
+        let out = s.step_cmd(false, GOOD_MV, stop_cmd(seq));
+        assert_eq!(out.stop_reason, Some(StopReason::AgentStop));
+        assert_eq!((out.speed, out.duty), (0, 0));
+    }
+
+    #[test]
+    fn brownout_mid_ramp_cuts_at_once() {
+        let mut s = shaped_running();
+        for _ in 0..2 {
+            s.step(false, GOOD_MV, Some(1000));
+        }
+        let out = s.step(false, Some(BROWNOUT_MV - 1), Some(1000));
+        assert_eq!(out.stop_reason, Some(StopReason::Brownout));
+        assert_eq!((out.speed, out.duty), (0, 0));
+    }
+
+    #[test]
+    fn watchdog_hold_keeps_the_shaped_speed() {
+        let mut s = shaped_running();
+        for _ in 0..3 {
+            s.step(false, GOOD_MV, Some(1000));
+        }
+        // Agent silent at applied 300 (commanded 1000): no further rise.
+        for i in 1..=HOLD_CYCLES {
+            let out = s.step(false, GOOD_MV, None);
+            assert_eq!(out.watchdog, WatchdogStatus::Holding { missed: i });
+            assert_eq!(out.speed, 300, "hold cycle {i}");
+        }
+        // Watchdog ramp from 1000: 900, 800, ... 100. Applied = min(ramp, 300).
+        let mut got = Vec::new();
+        for _ in 1..RAMP_CYCLES {
+            got.push(s.step(false, GOOD_MV, None).speed);
+        }
+        assert_eq!(got, [300, 300, 300, 300, 300, 300, 300, 200, 100]);
+        let out = s.step(false, GOOD_MV, None);
+        assert_eq!((out.state, out.speed, out.duty), (RunState::Stopped, 0, 0));
+        assert_eq!(out.stop_reason, Some(StopReason::AgentTimeout));
+    }
+
+    #[test]
+    fn watchdog_ramp_down_is_not_slowed_by_the_throttle() {
+        let silent_run = |cfg: ControllerConfig| {
+            let mut s = Sim::with(cfg);
+            s.press(GOOD_MV, None);
+            for _ in 0..10 {
+                s.step(false, GOOD_MV, Some(1000));
+            }
+            assert_eq!(s.step(false, GOOD_MV, Some(1000)).speed, 1000);
+            (0..(HOLD_CYCLES + RAMP_CYCLES))
+                .map(|_| {
+                    let out = s.step(false, GOOD_MV, None);
+                    (out.speed, out.duty, out.state)
+                })
+                .collect::<Vec<_>>()
+        };
+        let shaped = silent_run(ControllerConfig::new(DUTY_MAX, 3));
+        let plain = silent_run(test_cfg(DUTY_MAX, 3));
+        assert_eq!(shaped, plain);
+        assert_eq!(shaped.last(), Some(&(0, 0, RunState::Stopped)));
+    }
+
+    #[test]
+    fn next_start_after_any_cut_ramps_from_zero() {
+        type Cut = fn(&mut Sim) -> ControlOutput;
+        let cuts: [(Cut, StopReason); 4] = [
+            (|s| s.step(true, GOOD_MV, Some(1000)), StopReason::Button),
+            (
+                |s| {
+                    let seq = s.last_car_seq;
+                    s.step_cmd(false, GOOD_MV, stop_cmd(seq))
+                },
+                StopReason::AgentStop,
+            ),
+            (
+                |s| s.step(false, Some(BROWNOUT_MV - 1), Some(1000)),
+                StopReason::Brownout,
+            ),
+            (
+                |s| {
+                    let mut out = s.step(false, GOOD_MV, None);
+                    while out.state == RunState::Running {
+                        out = s.step(false, GOOD_MV, None);
+                    }
+                    out
+                },
+                StopReason::AgentTimeout,
+            ),
+        ];
+        for (cut, reason) in cuts {
+            let mut s = shaped_running();
+            for _ in 0..10 {
+                s.step(false, GOOD_MV, Some(1000));
+            }
+            s.release(GOOD_MV, Some(1000));
+            let out = cut(&mut s);
+            assert_eq!(out.stop_reason, Some(reason));
+            assert_eq!((out.speed, out.duty), (0, 0), "{reason:?}");
+            // The cut cycle itself must reset the shaper: the START cycle
+            // below would hide a missing reset (watchdog speed is 0 there).
+            assert_eq!(s.c.throttle.applied(), 0, "{reason:?}: shaper reset");
+            let out = s.press(GOOD_MV, Some(1000));
+            assert_eq!(out.state, RunState::Running, "{reason:?}");
+            assert_eq!(out.speed, 0, "{reason:?}: START cycle applies 0");
+            assert_eq!(s.step(false, GOOD_MV, Some(1000)).speed, 100, "{reason:?}");
+            assert_eq!(s.step(false, GOOD_MV, Some(1000)).speed, 200, "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn refused_start_keeps_the_motor_off() {
+        let mut s = Sim::with(ControllerConfig::new(DUTY_MAX, 3));
+        let out = s.press(Some(BROWNOUT_MV - 1), Some(1000));
+        assert_eq!(out.refused, Some(RefusalReason::BatteryLow));
+        assert_eq!((out.state, out.speed, out.duty), (RunState::Idle, 0, 0));
+    }
+
+    #[test]
+    fn min_duty_maps_speed_1_to_min_and_0_to_zero() {
+        let mut cfg = test_cfg(1023, 3);
+        cfg.throttle.min_duty_permille = 200;
+        let mut s = Sim::with(cfg);
+        assert_eq!(s.step(false, GOOD_MV, None).duty, 0, "IDLE");
+        s.press(GOOD_MV, None);
+        assert_eq!(s.step(false, GOOD_MV, Some(0)).duty, 0);
+        let out = s.step(false, GOOD_MV, Some(1));
+        assert_eq!((out.speed, out.duty), (1, 204));
+        let out = s.step(false, GOOD_MV, Some(1000));
+        assert_eq!((out.speed, out.duty), (1000, 1023));
+        let out = s.step(true, GOOD_MV, Some(1000));
+        assert_eq!((out.state, out.duty), (RunState::Stopped, 0));
     }
 }
