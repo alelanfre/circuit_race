@@ -82,6 +82,12 @@ fn main() -> ! {
         cfg.car_id
     );
     log_pin_map();
+    // Throttle shaping (crates/core/src/throttle.rs). min duty 0 permille
+    // means "not calibrated yet" (issues.md).
+    println!(
+        "throttle: accel={}/cycle (0 = no limit) min_duty={} permille of {}",
+        cfg.throttle.accel_per_cycle, cfg.throttle.min_duty_permille, cfg.duty_max
+    );
 
     let mut raw = [0u16; MAX_SENSORS];
     let mut cycle: u32 = 0;
