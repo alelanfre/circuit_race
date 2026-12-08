@@ -7,7 +7,10 @@
 //!
 //! Optional LLM strategist: started only when `OPENROUTER_API_KEY` is set and
 //! not blank (see [`decision_api::strategist`]); `OPENROUTER_MODEL` and
-//! `OPENROUTER_BASE_URL` override the model and the API root. The key is read
+//! `OPENROUTER_BASE_URL` override the model and the API root.
+//! `OPENROUTER_STRATEGIST=decisions` selects the opt-in alpha Decisions
+//! backend instead of the default chat backend, with
+//! `OPENROUTER_DECISIONS_MODEL` for its model. The key is read
 //! from the environment only and never logged.
 //!
 //! Optional car token: when `DECISION_API_TOKEN` is set and not blank,
@@ -150,7 +153,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         decision_api::app_with_config(decision_api::AppConfig { token, session_log });
     match StrategistConfig::from_env() {
         Some(cfg) => {
-            tracing::info!(model = %cfg.model, period = ?cfg.period, "LLM strategist enabled");
+            tracing::info!(
+                backend = cfg.backend.as_str(),
+                model = %cfg.active_model(),
+                period = ?cfg.period,
+                "LLM strategist enabled"
+            );
             strategist::spawn(cfg, params, telemetry)?;
         }
         None => tracing::info!("LLM strategist disabled ({} not set)", strategist::KEY_ENV),
