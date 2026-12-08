@@ -6,7 +6,7 @@ use circuit_race_core::protocol::{
     decode_command, encode_state, CarState, Command, RunState, MAX_COMMAND_JSON_LEN, MAX_SENSORS,
     MAX_STATE_JSON_LEN,
 };
-use decision_api::policy::{FAST_SPEED, SLOW_SPEED};
+use decision_api::policy::{FAST_SPEED, LOST_LINE_STOP_AFTER, SLOW_SPEED};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
@@ -15,7 +15,12 @@ const WIRE_EXAMPLE: &str = r#"{"version":1,"seq":42,"line_position":-250,"sensor
 
 /// Send a request and return status plus collected body bytes.
 async fn send(req: Request<Body>) -> (StatusCode, Vec<u8>) {
-    let res = decision_api::app().oneshot(req).await.unwrap();
+    send_to(decision_api::app(), req).await
+}
+
+/// Send a request to a given router (keeps its line-lost streak).
+async fn send_to(app: axum::Router, req: Request<Body>) -> (StatusCode, Vec<u8>) {
+    let res = app.oneshot(req).await.unwrap();
     let status = res.status();
     let bytes = res.into_body().collect().await.unwrap().to_bytes();
     (status, bytes.to_vec())
@@ -23,11 +28,31 @@ async fn send(req: Request<Body>) -> (StatusCode, Vec<u8>) {
 
 /// POST a raw string to /v1/decide with a JSON content type.
 async fn post_json(body: impl Into<String>) -> (StatusCode, Vec<u8>) {
+    post_json_to(decision_api::app(), body).await
+}
+
+async fn post_json_to(app: axum::Router, body: impl Into<String>) -> (StatusCode, Vec<u8>) {
     let req = Request::post("/v1/decide")
         .header("content-type", "application/json")
         .body(Body::from(body.into()))
         .unwrap();
-    send(req).await
+    send_to(app, req).await
+}
+
+/// POST `n` RUNNING snapshots without the line to one router, return the last command.
+async fn post_lost_running(app: &axum::Router, n: u16) -> Command {
+    let mut last = None;
+    for seq in 0..u32::from(n) {
+        let json = state_json(|s| {
+            s.seq = seq;
+            s.line_position = None;
+            s.state = RunState::Running;
+        });
+        let (status, body) = post_json_to(app.clone(), json).await;
+        assert_eq!(status, StatusCode::OK);
+        last = Some(serde_json::from_slice(&body).unwrap());
+    }
+    last.unwrap()
 }
 
 fn state_json(mutate: impl FnOnce(&mut CarState)) -> String {
@@ -67,12 +92,41 @@ async fn decide_accepts_wire_example() {
 }
 
 #[tokio::test]
-async fn decide_line_lost_stops() {
-    let (status, body) = post_json(state_json(|s| s.line_position = None)).await;
-    assert_eq!(status, StatusCode::OK);
-    let cmd: Command = serde_json::from_slice(&body).unwrap();
+async fn decide_line_lost_stops_after_streak() {
+    let app = decision_api::app();
+    let cmd = post_lost_running(&app, LOST_LINE_STOP_AFTER - 1).await;
+    assert_eq!(cmd.speed, 0);
+    assert!(!cmd.is_stop());
+    let cmd = post_lost_running(&app, 1).await;
     assert_eq!(cmd.speed, 0);
     assert!(cmd.is_stop());
+}
+
+#[tokio::test]
+async fn line_seen_resets_lost_streak() {
+    let app = decision_api::app();
+    post_lost_running(&app, LOST_LINE_STOP_AFTER - 1).await;
+    let seen = state_json(|s| {
+        s.line_position = Some(0);
+        s.state = RunState::Running;
+    });
+    assert_eq!(post_json_to(app.clone(), seen).await.0, StatusCode::OK);
+    let cmd = post_lost_running(&app, 1).await;
+    assert!(!cmd.is_stop());
+}
+
+#[tokio::test]
+async fn out_of_range_fields_are_422() {
+    let bad = [
+        state_json(|s| s.sensor_count = MAX_SENSORS as u8 + 1),
+        state_json(|s| s.line_position = Some(1001)),
+        state_json(|s| s.line_position = Some(-1001)),
+        state_json(|s| s.speed = 1001),
+    ];
+    for json in bad {
+        let (status, _) = post_json(json.clone()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+    }
 }
 
 #[tokio::test]
@@ -145,7 +199,8 @@ async fn unknown_path_is_404() {
 /// firmware's receive buffer.
 #[tokio::test]
 async fn device_codec_round_trip_worst_case() {
-    let state = CarState {
+    // Largest JSON the device can produce must fit its buffer.
+    let widest = CarState {
         seq: u32::MAX,
         line_position: Some(i16::MIN),
         sensors: [u16::MAX; MAX_SENSORS],
@@ -155,8 +210,21 @@ async fn device_codec_round_trip_worst_case() {
         state: RunState::Stopped,
         ..CarState::default()
     };
+    let mut wide_buf = [0u8; MAX_STATE_JSON_LEN];
+    encode_state(&widest, &mut wide_buf).expect("worst-case state fits device buffer");
+    // Widest state the API accepts (all fields at the edge of their range).
+    let state = CarState {
+        seq: u32::MAX,
+        line_position: Some(-1000),
+        sensors: [u16::MAX; MAX_SENSORS],
+        sensor_count: MAX_SENSORS as u8,
+        speed: 1000,
+        battery_mv: u16::MAX,
+        state: RunState::Stopped,
+        ..CarState::default()
+    };
     let mut buf = [0u8; MAX_STATE_JSON_LEN];
-    let len = encode_state(&state, &mut buf).expect("worst-case state fits device buffer");
+    let len = encode_state(&state, &mut buf).expect("state fits device buffer");
     let req = Request::post("/v1/decide")
         .header("content-type", "application/json")
         .body(Body::from(buf[..len].to_vec()))
@@ -174,19 +242,27 @@ async fn device_codec_round_trip_worst_case() {
     assert!(!cmd.is_stop());
 }
 
-/// Lost line (`null` position) encoded by the device codec yields speed 0 + STOP.
+/// Lost line (`null` position) encoded by the device codec: speed 0, and the
+/// STOP flag once the streak reaches the threshold.
 #[tokio::test]
 async fn device_codec_lost_line_stops() {
+    let app = decision_api::app();
     let state = CarState {
         seq: 7,
         line_position: None,
+        state: RunState::Running,
         ..CarState::default()
     };
     let mut buf = [0u8; MAX_STATE_JSON_LEN];
     let len = encode_state(&state, &mut buf).unwrap();
-    let (status, body) = post_json(String::from_utf8(buf[..len].to_vec()).unwrap()).await;
-    assert_eq!(status, StatusCode::OK);
-    let cmd = decode_command(&body).unwrap();
+    let json = String::from_utf8(buf[..len].to_vec()).unwrap();
+    let mut cmd = None;
+    for _ in 0..LOST_LINE_STOP_AFTER {
+        let (status, body) = post_json_to(app.clone(), json.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        cmd = Some(decode_command(&body).unwrap());
+    }
+    let cmd = cmd.unwrap();
     assert_eq!((cmd.seq, cmd.speed), (7, 0));
     assert!(cmd.is_stop());
 }

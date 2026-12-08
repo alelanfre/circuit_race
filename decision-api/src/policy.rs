@@ -1,5 +1,5 @@
 //! Rule-based driving policy (v0): centered -> fast, off-center -> slower,
-//! line lost -> stop.
+//! line lost for [`LOST_LINE_STOP_AFTER`] snapshots in a row -> stop.
 //!
 //! This is the "brain" of the v0 system. It is deliberately simple so that
 //! the whole control loop can be verified on the bench before any learned
@@ -27,20 +27,29 @@ pub const SLOW_SPEED: u16 = 400;
 /// Half-width of the "centered" band in line-position units (-1000..=1000).
 /// 250 is one quarter of the full scale on each side of center.
 pub const CENTER_BAND: i16 = 250;
+/// Consecutive snapshots without the line before the STOP flag is sent.
+/// 3 x 50 ms = 150 ms: enough to ride over a gap, a tight curve or one noisy
+/// ADC read, short enough that a car really off the track stops quickly.
+pub const LOST_LINE_STOP_AFTER: u16 = 3;
 
 /// Decide the next command for `state`. Always echoes `state.seq` so the car
-/// can match the command to the snapshot it answers.
+/// can match the command to the snapshot it answers. `lost_streak` is the
+/// number of consecutive snapshots without the line, this one included
+/// (0 when the line is seen).
 ///
 /// Never panics for any input. `unsigned_abs` is used instead of `abs` so
 /// that `i16::MIN` cannot overflow.
-pub fn decide(state: &CarState) -> Command {
-    // Line lost: speed 0 AND the STOP flag, so the car leaves RUNNING and needs
-    // a physical START. Speed 0 alone would keep it RUNNING and let it drive off
-    // by itself as soon as the line reappears (e.g. when put back on the track).
+pub fn decide(state: &CarState, lost_streak: u16) -> Command {
+    // Line lost briefly: speed 0 without the flag (the motor coasts), so the
+    // car can ride over a gap. Lost for LOST_LINE_STOP_AFTER snapshots: speed 0
+    // AND the STOP flag, so the car leaves RUNNING and needs a physical START.
+    // Speed 0 alone would keep it RUNNING and let it drive off by itself as
+    // soon as the line reappears (e.g. when put back on the track).
     let (speed, flags) = match state.line_position {
         Some(p) if p.unsigned_abs() <= CENTER_BAND.unsigned_abs() => (FAST_SPEED, 0),
         Some(_) => (SLOW_SPEED, 0),
-        None => (0, flags::STOP),
+        None if lost_streak >= LOST_LINE_STOP_AFTER => (0, flags::STOP),
+        None => (0, 0),
     };
     Command {
         seq: state.seq,
@@ -72,40 +81,56 @@ mod tests {
 
     #[test]
     fn centered_line_is_fast() {
-        assert_eq!(decide(&at(Some(0))).speed, FAST_SPEED);
+        assert_eq!(decide_seen(&at(Some(0))).speed, FAST_SPEED);
     }
 
     #[test]
     fn center_band_boundaries_are_fast() {
-        assert_eq!(decide(&at(Some(250))).speed, FAST_SPEED);
-        assert_eq!(decide(&at(Some(-250))).speed, FAST_SPEED);
+        assert_eq!(decide_seen(&at(Some(250))).speed, FAST_SPEED);
+        assert_eq!(decide_seen(&at(Some(-250))).speed, FAST_SPEED);
     }
 
     #[test]
     fn just_outside_center_band_is_slow() {
-        assert_eq!(decide(&at(Some(251))).speed, SLOW_SPEED);
-        assert_eq!(decide(&at(Some(-251))).speed, SLOW_SPEED);
+        assert_eq!(decide_seen(&at(Some(251))).speed, SLOW_SPEED);
+        assert_eq!(decide_seen(&at(Some(-251))).speed, SLOW_SPEED);
     }
 
     #[test]
     fn extreme_positions_are_slow() {
-        assert_eq!(decide(&at(Some(-1000))).speed, SLOW_SPEED);
-        assert_eq!(decide(&at(Some(1000))).speed, SLOW_SPEED);
-        assert_eq!(decide(&at(Some(i16::MIN))).speed, SLOW_SPEED);
-        assert_eq!(decide(&at(Some(i16::MAX))).speed, SLOW_SPEED);
+        assert_eq!(decide_seen(&at(Some(-1000))).speed, SLOW_SPEED);
+        assert_eq!(decide_seen(&at(Some(1000))).speed, SLOW_SPEED);
+        assert_eq!(decide_seen(&at(Some(i16::MIN))).speed, SLOW_SPEED);
+        assert_eq!(decide_seen(&at(Some(i16::MAX))).speed, SLOW_SPEED);
+    }
+
+    /// `decide` for a snapshot where the line is seen (streak 0).
+    fn decide_seen(state: &CarState) -> Command {
+        decide(state, 0)
     }
 
     #[test]
-    fn lost_line_stops() {
-        let cmd = decide(&at(None));
-        assert_eq!(cmd.speed, 0);
-        assert!(cmd.is_stop());
+    fn briefly_lost_line_coasts_without_stop() {
+        for streak in 1..LOST_LINE_STOP_AFTER {
+            let cmd = decide(&at(None), streak);
+            assert_eq!(cmd.speed, 0);
+            assert!(!cmd.is_stop(), "streak {streak}");
+        }
+    }
+
+    #[test]
+    fn lost_line_stops_after_streak() {
+        for streak in [LOST_LINE_STOP_AFTER, u16::MAX] {
+            let cmd = decide(&at(None), streak);
+            assert_eq!(cmd.speed, 0);
+            assert!(cmd.is_stop());
+        }
     }
 
     #[test]
     fn seq_is_echoed() {
         for seq in [0, 42, u32::MAX] {
-            assert_eq!(decide(&with_seq(seq)).seq, seq);
+            assert_eq!(decide_seen(&with_seq(seq)).seq, seq);
         }
     }
 
@@ -118,7 +143,7 @@ mod tests {
             at(Some(i16::MAX)),
         ];
         for state in inputs {
-            let cmd = decide(&state);
+            let cmd = decide_seen(&state);
             assert_eq!(cmd.flags, 0);
             assert!(!cmd.is_stop());
         }
@@ -127,8 +152,8 @@ mod tests {
     #[test]
     fn speed_never_exceeds_scale() {
         for p in [i16::MIN, -1000, -251, -250, 0, 250, 251, 1000, i16::MAX] {
-            assert!(decide(&at(Some(p))).speed <= 1000, "position {p}");
+            assert!(decide_seen(&at(Some(p))).speed <= 1000, "position {p}");
         }
-        assert!(decide(&at(None)).speed <= 1000);
+        assert!(decide(&at(None), LOST_LINE_STOP_AFTER).speed <= 1000);
     }
 }
