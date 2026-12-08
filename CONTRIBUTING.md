@@ -55,13 +55,13 @@ Safety:
 
 - Flash with the wheels off the ground.
 - The firmware boots in IDLE with motor duty 0 and starts only after a button press. A button held at power-on is ignored until released.
-- With `LocalStubAgent` the car drives at 300/1000 while RUNNING, even with no line detected. Bench test only.
+- With `LocalStubAgent` the car drives at 300/1000 while RUNNING and the line is seen; it stops (STOP flag) after 3 snapshots without the line.
 
 Bench checks over serial (status line about once per second):
 
 - `raw=[..]` shows the IR readings left to right, after `IR_INVERT_RAW` and before calibration. Hold a sensor over the black line and then over the background. The core expects the value to rise over the line. If it drops instead, set `IR_INVERT_RAW = true` in `firmware/src/hal_adapters.rs`.
 - `cal=true|false` shows whether the line calibration is valid. Calibration learns min and max only while IDLE: sweep every sensor across line and background until `cal=true`. Until then `line=None`.
-- Still unverified on hardware: boot shows IDLE with duty 0; a button press gives speed 300; STOP cuts the motor; a loop stall over 200 ms resets the chip; a panic resets the chip.
+- Verified on hardware with the self-tests (SOFTWARE.md, "Hardware self-tests"): boot in IDLE with duty 0, PWM duty on GPIO11, a loop stall over 200 ms resets the chip, a panic resets the chip. Still unverified: a button press gives speed 300 and STOP cuts the motor (needs the button and IR sensors wired).
 
 ## Toolchain pins
 
