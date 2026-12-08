@@ -102,7 +102,8 @@ pub struct ControlOutput {
     /// Watchdog status after this cycle.
     pub watchdog: WatchdogStatus,
     /// Button event handled this cycle, if any. A START refused because the
-    /// measured battery is below the brownout threshold is reported as `None`.
+    /// measured battery is below the brownout threshold, or because the IR
+    /// calibration is not valid yet, is reported as `None`.
     pub event: Option<InputEvent>,
     /// Snapshot to send to the agent.
     pub car_state: CarState,
@@ -184,7 +185,10 @@ impl Controller {
         let mut event = self
             .input
             .update(inputs.button_low, inputs.now_ms, was_running);
-        if event == Some(InputEvent::Start) && low_battery {
+        // Same for an invalid IR calibration: every sensor would read 0, the
+        // line would always be lost and the car would drive blind (or be
+        // stopped at once by the agent). Sweep the sensors before START.
+        if event == Some(InputEvent::Start) && (low_battery || !self.calibration.is_valid()) {
             event = None;
         }
         match event {
@@ -284,6 +288,25 @@ mod tests {
 
     const DUTY_MAX: u16 = 1000;
 
+    /// Controller whose IR calibration is already valid (START is refused
+    /// otherwise).
+    fn calibrated(cfg: ControllerConfig) -> Controller {
+        let mut c = Controller::new(cfg);
+        c.calibration_mut().observe(&[0; MAX_SENSORS]);
+        c.calibration_mut().observe(&[1000; MAX_SENSORS]);
+        c
+    }
+
+    #[test]
+    fn start_refused_while_calibration_invalid() {
+        let mut c = Controller::new(ControllerConfig::new(DUTY_MAX, 3));
+        c.step(&inputs(0, false, None));
+        c.step(&inputs(50, true, None));
+        let out = c.step(&inputs(100, true, None));
+        assert_eq!(out.event, None);
+        assert_eq!(out.state, RunState::Idle);
+    }
+
     fn inputs(now_ms: u64, button_low: bool, command: Option<Command>) -> ControlInputs<'static> {
         ControlInputs {
             now_ms,
@@ -303,7 +326,7 @@ mod tests {
     }
 
     fn started() -> (Controller, u64) {
-        let mut c = Controller::new(ControllerConfig::new(DUTY_MAX, 3));
+        let mut c = calibrated(ControllerConfig::new(DUTY_MAX, 3));
         c.step(&inputs(0, false, None));
         c.step(&inputs(50, false, None));
         c.step(&inputs(100, true, None));
@@ -318,7 +341,7 @@ mod tests {
 
     #[test]
     fn boots_idle_with_zero_duty() {
-        let mut c = Controller::new(ControllerConfig::new(DUTY_MAX, 3));
+        let mut c = calibrated(ControllerConfig::new(DUTY_MAX, 3));
         let out = c.step(&inputs(0, false, cmd(1, 1000)));
         assert_eq!(out.state, RunState::Idle);
         assert_eq!(out.duty, 0);
@@ -394,7 +417,7 @@ mod tests {
 
     #[test]
     fn seq_increments() {
-        let mut c = Controller::new(ControllerConfig::new(DUTY_MAX, 3));
+        let mut c = calibrated(ControllerConfig::new(DUTY_MAX, 3));
         let a = c.step(&inputs(0, false, None)).car_state.seq;
         let b = c.step(&inputs(50, false, None)).car_state.seq;
         assert_eq!(b, a + 1);
@@ -426,7 +449,7 @@ mod tests {
     impl Sim {
         fn with(cfg: ControllerConfig) -> Self {
             Self {
-                c: Controller::new(cfg),
+                c: calibrated(cfg),
                 t: 0,
                 last_car_seq: 0,
                 sensors: [0; 3],
