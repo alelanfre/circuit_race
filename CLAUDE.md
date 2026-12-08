@@ -1,0 +1,39 @@
+# CLAUDE.md
+
+Guidance for AI assistants working on this repository.
+
+## Project summary
+
+Circuit Race: autonomous miniature race cars driven by an AI agent. Onboard controller (ESP32/RP2040) acts as handler; remote Decision API acts as the brain. Target platform: Mini 4WD-scale chassis.
+
+## Security rules (non-negotiable)
+
+- **Never** commit API keys, tokens, passwords, or credentials in any file, commit message, or branch.
+- Secrets live only on the device (chip) or in environment variables / a local untracked `.env` file.
+- The `.env` file must be listed in `.gitignore`.
+- If a secret is accidentally committed, rotate it immediately and purge it from git history.
+- Do not log raw sensor dumps or personal data to the repository.
+
+## Code conventions
+
+- Keep the firmware lean: the controller is an executor, not a thinker. Business logic belongs to the agent.
+- Every physical input (GPIO pin to ground) must be mapped through the input mapping layer before becoming an application event.
+- All actuator commands must pass through a safety watchdog with a timeout.
+- Prefer small, testable modules over monolithic files.
+- Document every pin and every magic number in a `pins.md` or inline comments.
+
+## Commit style
+
+- Use conventional commits: `feat:`, `fix:`, `docs:`, `chore:`.
+- One logical change per commit.
+- Write commit messages in English.
+
+## Branching
+
+- `main` is always stable and buildable.
+- Feature work happens on short-lived branches named `feature/<name>`.
+- Pull requests require a short description of what changed and why.
+
+## Language
+
+- Code and docs in English. Italian is fine for personal notes outside the repo.
