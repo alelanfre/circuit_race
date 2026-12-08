@@ -143,6 +143,26 @@ USB serial bridge (bench, before WiFi): build the firmware with `cargo build --r
 
 The Milestone 4 WiFi client is not implemented yet. `LocalStubAgent` echoes the state `seq` and returns speed 300/1000 while the line is seen, so Milestones 1 and 2 run without WiFi. Like the Decision API policy it answers speed 0 while the line is lost and adds the STOP flag after 3 consecutive RUNNING snapshots without it (`STUB_LOST_LINE_STOP_AFTER`).
 
+## LLM strategist (OpenRouter)
+
+Optional, off by default. The rule-based policy reads its parameters (`PolicyParams`: `fast_speed`, `slow_speed`, `center_band`, `lost_line_stop_after`; defaults 800, 400, 250, 3) from shared state. When `OPENROUTER_API_KEY` is set and not blank, `decision-api` also starts a strategist task (`decision-api/src/strategist.rs`) that every 5 s (`STRATEGY_PERIOD`) takes the telemetry window (decisions, RUNNING snapshots, RUNNING snapshots without the line, STOP commands sent, mean `|line_position|` over RUNNING snapshots with the line, mean speed reported by the car over RUNNING snapshots) and POSTs it, with the current parameters, to `{OPENROUTER_BASE_URL}/chat/completions`. The model must answer only `{"fast_speed":int,"slow_speed":int,"center_band":int}`; the first `{...}` in the answer is parsed, so prose or code fences around it are tolerated.
+
+The LLM is never on the 20 Hz path: each `/v1/decide` request copies the current parameters and answers locally; a slow or failing LLM only delays the next tuning.
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `OPENROUTER_API_KEY` | unset | enables the strategist; read from the environment only, sent only in the `Authorization: Bearer` header, never logged or written to files |
+| `OPENROUTER_MODEL` | `perplexity/sonar` | OpenRouter model id |
+| `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | API root (tests point it to a local mock) |
+
+See `decision-api/.env.example`; the real `.env` is untracked.
+
+Safety limits (`PolicyParams::clamped`, applied to every proposal): speeds 0..=900 (`SPEED_LIMIT_MAX` = `FAST_SPEED` + 100, so the model can never drive at full throttle) with `slow_speed <= fast_speed` (a too-high `slow_speed` is lowered, never `fast_speed` raised), `center_band` 50..=600, `lost_line_stop_after` 1..=10. The model cannot change `lost_line_stop_after` nor the calibration and STOP rules; an untracked car (64-client table full) still gets STOP on its first RUNNING snapshot without the line.
+
+Failure behaviour: an HTTP error, a non-2xx status, a timeout (10 s, `REQUEST_TIMEOUT`), a body that is not JSON, an answer without a JSON object or with missing fields logs one warning and keeps the previous parameters. A window without RUNNING snapshots makes no request (debug log). Each update logs one info line with the old and new parameters.
+
+Cost note: `perplexity/sonar` is a web-search model billed per request; at one call every 5 s while the car runs that is up to 720 calls per hour. A non-search model set via `OPENROUTER_MODEL` may be cheaper.
+
 ## Hardware self-tests
 
 `firmware/examples/` holds self-checking test firmwares for the ESP32-S3. Each one prints `TEST <name> START`, one `PASS`/`FAIL`/`INFO`/`SKIP` line per check and `TEST <name> DONE` on UART0. Run them with `firmware/hwtest.ps1` (PowerShell, board on COM4, nothing else using the port): `.\hwtest.ps1 -All` builds, flashes, resets via RTS, captures and judges every test, then flashes the main firmware back; `.\hwtest.ps1 -Name hw_pwm` runs one. Logs go to `firmware/target/hwtests/`. A test passes only with `DONE`, at least one `PASS` and no `FAIL`.

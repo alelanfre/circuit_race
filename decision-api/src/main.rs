@@ -3,10 +3,16 @@
 //! Bind address comes from `DECISION_API_ADDR` (default loopback `127.0.0.1:8080`,
 //! so the API is not exposed on the LAN unless explicitly configured; to accept the
 //! car over WiFi set e.g. `0.0.0.0:8080`). Log filter comes from `RUST_LOG`
-//! (default `info`). No secrets are read here; any future credentials must come
-//! from env vars.
+//! (default `info`).
+//!
+//! Optional LLM strategist: started only when `OPENROUTER_API_KEY` is set and
+//! not blank (see [`decision_api::strategist`]); `OPENROUTER_MODEL` and
+//! `OPENROUTER_BASE_URL` override the model and the API root. The key is read
+//! from the environment only and never logged.
 
 use std::net::SocketAddr;
+
+use decision_api::strategist::{self, StrategistConfig};
 
 /// Default bind address: loopback only, port 8080.
 const DEFAULT_ADDR: &str = "127.0.0.1:8080";
@@ -54,7 +60,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
     tracing::info!(%bound, "decision-api listening");
-    axum::serve(listener, decision_api::app())
+    let (router, params, telemetry) = decision_api::app_with_handles();
+    match StrategistConfig::from_env() {
+        Some(cfg) => {
+            tracing::info!(model = %cfg.model, period = ?cfg.period, "LLM strategist enabled");
+            strategist::spawn(cfg, params, telemetry)?;
+        }
+        None => tracing::info!("LLM strategist disabled ({} not set)", strategist::KEY_ENV),
+    }
+    axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())

@@ -76,6 +76,7 @@ cargo run -p decision-api
 - Bind address from env `DECISION_API_ADDR` (default `127.0.0.1:8080`).
 - The default is loopback only. To let the car reach the API over WiFi, set `DECISION_API_ADDR=0.0.0.0:8080`. The API has no authentication: use it only on a trusted LAN.
 - Log level via `RUST_LOG` (default `info`).
+- Optional LLM strategist: set `OPENROUTER_API_KEY` (and optionally `OPENROUTER_MODEL`, default `perplexity/sonar`) to let an LLM retune the policy every 5 s within fixed safety limits; unset, the API runs the default policy. See `decision-api/.env.example` and SOFTWARE.md, "LLM strategist (OpenRouter)". Keep the key in your shell or an untracked `.env`.
 - `GET /health` returns `ok`.
 - `POST /v1/decide` takes a car state and returns a command.
 
