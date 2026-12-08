@@ -1,0 +1,39 @@
+[package]
+name = "circuit-race-firmware"
+description = "ESP32-S3 bare-metal firmware: dumb executor for the Circuit Race agent"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+# esp toolchain ships rustc 1.97; esp-hal 1.2 needs 1.95. Declaring it lets the
+# resolver avoid transitive crates that need a newer compiler.
+rust-version = "1.95"
+resolver = "3"
+
+# Not a member of the root (host) workspace: own target and toolchain.
+[workspace]
+
+[[bin]]
+name = "circuit-race-firmware"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+circuit-race-core = { path = "../crates/core" }
+# Exact pins: newer releases (esp-hal 1.3, esp-println 0.19, ...) need rustc 1.100.
+esp-hal = { version = "=1.2.0", features = ["esp32s3", "unstable"] }
+esp-println = { version = "=0.18.0", default-features = false, features = ["esp32s3", "uart", "critical-section"] }
+# custom-halt: on panic call our `custom_halt` (chip reset, motor off) instead
+# of parking in `loop {}` while LEDC keeps driving the motor.
+esp-backtrace = { version = "=0.20.0", features = ["esp32s3", "panic-handler", "println", "custom-halt"] }
+esp-bootloader-esp-idf = { version = "=0.6.0", features = ["esp32s3"] }
+
+[profile.dev]
+# Unoptimized Xtensa code is too slow and too large; keep debug builds usable.
+opt-level = "s"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+debug = 2
