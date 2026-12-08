@@ -19,8 +19,9 @@
 //! Version rule: the car and the API must speak the same protocol version.
 //! A request whose `version` is not exactly [`PROTOCOL_VERSION`] is rejected
 //! rather than guessed at, so a firmware/API mismatch is loud, not silent.
-//! The first mismatch is logged as a warning, later ones at debug level so a
-//! car sending 20 requests per second does not flood the log.
+//! A mismatch is logged as a warning at most once per
+//! `VERSION_WARN_INTERVAL` (others at debug level), so cars sending 20
+//! requests per second do not flood the log.
 //!
 //! Line-lost streak: the router keeps one counter of consecutive RUNNING
 //! snapshots without the line per client IP address (one car per IP), reset
@@ -30,8 +31,8 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::{
     extract::{ConnectInfo, DefaultBodyLimit, State},
@@ -57,9 +58,22 @@ const MAX_BODY_BYTES: usize = 1024;
 // Compile-time guard: the largest state the car can send must always fit.
 const _: () = assert!(MAX_STATE_JSON_LEN <= MAX_BODY_BYTES);
 
-/// Set after a version mismatch has been logged as a warning; cleared by the
-/// next request with the right version, so a later mismatch warns again.
-static VERSION_MISMATCH_WARNED: AtomicBool = AtomicBool::new(false);
+/// Minimum time between two version-mismatch warnings (others go to debug).
+const VERSION_WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// When the last version-mismatch warning was logged.
+static LAST_VERSION_WARN: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// `true` if a version-mismatch warning may be logged now (rate limit).
+fn version_warn_due() -> bool {
+    let mut last = LAST_VERSION_WARN.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if last.is_some_and(|t| now.duration_since(t) < VERSION_WARN_INTERVAL) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
 
 /// Line-lost streak and the seq of the last snapshot that changed it.
 #[derive(Debug, Default)]
@@ -71,8 +85,9 @@ struct LostStreak {
 /// Line-lost streaks per client IP (`None` = client address unknown).
 type Streaks = HashMap<Option<IpAddr>, LostStreak>;
 
-/// Bound on tracked clients: a LAN with a few cars never gets near it; past
-/// it the map is cleared rather than grown without limit.
+/// Bound on tracked clients: a LAN with a few cars never gets near it. Past
+/// it a new client evicts one entry with no streak in progress; if every
+/// entry has one, the new client is served without being tracked.
 const MAX_TRACKED_CLIENTS: usize = 64;
 
 /// Build the HTTP router. Each router has its own line-lost streak counters.
@@ -93,6 +108,32 @@ fn in_range(state: &CarState) -> bool {
         && state.speed <= SPEED_MAX
 }
 
+/// Apply one snapshot to `lost` and return the streak to decide with.
+///
+/// A snapshot that is not RUNNING resets the streak and the seq baseline (a
+/// rebooted car starts IDLE with seq 0). A RUNNING snapshot counts only if
+/// its seq is newer than the last one (serial arithmetic, as on the car):
+/// retries and late out-of-order snapshots leave the streak unchanged.
+fn update_streak(lost: &mut LostStreak, state: &CarState) -> u16 {
+    if state.state != RunState::Running {
+        lost.count = 0;
+        lost.last_seq = Some(state.seq);
+        return 0;
+    }
+    let newer = lost
+        .last_seq
+        .is_none_or(|last| (1..=u32::MAX / 2).contains(&state.seq.wrapping_sub(last)));
+    if newer {
+        lost.count = if state.line_position.is_none() {
+            lost.count.saturating_add(1)
+        } else {
+            0
+        };
+        lost.last_seq = Some(state.seq);
+    }
+    lost.count
+}
+
 async fn health() -> &'static str {
     "ok"
 }
@@ -103,42 +144,40 @@ async fn decide(
     Json(state): Json<CarState>,
 ) -> Result<Json<Command>, (StatusCode, &'static str)> {
     if state.version != PROTOCOL_VERSION {
-        if VERSION_MISMATCH_WARNED.swap(true, Ordering::Relaxed) {
-            tracing::debug!(version = state.version, "unsupported protocol version");
-        } else {
+        if version_warn_due() {
             tracing::warn!(
                 version = state.version,
                 expected = PROTOCOL_VERSION,
-                "unsupported protocol version (further mismatches logged at debug)"
+                "unsupported protocol version (repeats within 60 s logged at debug)"
             );
+        } else {
+            tracing::debug!(version = state.version, "unsupported protocol version");
         }
         return Err((StatusCode::BAD_REQUEST, "unsupported protocol version"));
     }
-    VERSION_MISMATCH_WARNED.store(false, Ordering::Relaxed);
     if !in_range(&state) {
         return Err((StatusCode::UNPROCESSABLE_ENTITY, "field out of range"));
     }
     let streak = {
-        // A poisoned lock only means another request panicked; the counter is
-        // still a plain number, so keep using it.
         let client = extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|ConnectInfo(addr)| addr.ip());
+        // A poisoned lock only means another request panicked; the counters
+        // are still plain numbers, so keep using them.
         let mut streaks = streaks.lock().unwrap_or_else(|e| e.into_inner());
         if streaks.len() >= MAX_TRACKED_CLIENTS && !streaks.contains_key(&client) {
-            streaks.clear();
-        }
-        let lost = streaks.entry(client).or_default();
-        if state.line_position.is_none() && state.state == RunState::Running {
-            // A retried snapshot (same seq) must not count twice.
-            if lost.last_seq != Some(state.seq) {
-                lost.count = lost.count.saturating_add(1);
+            let idle = streaks.iter().find(|(_, s)| s.count == 0).map(|(k, _)| *k);
+            if let Some(key) = idle {
+                streaks.remove(&key);
             }
-        } else {
-            lost.count = 0;
         }
-        lost.last_seq = Some(state.seq);
-        lost.count
+        let mut untracked = LostStreak::default();
+        let lost = if streaks.len() < MAX_TRACKED_CLIENTS || streaks.contains_key(&client) {
+            streaks.entry(client).or_default()
+        } else {
+            &mut untracked
+        };
+        update_streak(lost, &state)
     };
     let cmd = policy::decide(&state, streak);
     tracing::debug!(
@@ -148,4 +187,39 @@ async fn decide(
         "decision"
     );
     Ok(Json(cmd))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn running(seq: u32) -> CarState {
+        CarState {
+            seq,
+            line_position: None,
+            state: RunState::Running,
+            ..CarState::default()
+        }
+    }
+
+    #[test]
+    fn late_older_snapshot_does_not_advance_streak() {
+        let mut lost = LostStreak::default();
+        assert_eq!(update_streak(&mut lost, &running(10)), 1);
+        assert_eq!(update_streak(&mut lost, &running(11)), 2);
+        assert_eq!(update_streak(&mut lost, &running(10)), 2);
+        assert_eq!(update_streak(&mut lost, &running(12)), 3);
+    }
+
+    #[test]
+    fn idle_snapshot_resets_seq_baseline_after_reboot() {
+        let mut lost = LostStreak::default();
+        update_streak(&mut lost, &running(500));
+        let idle = CarState {
+            seq: 0,
+            ..CarState::default()
+        };
+        assert_eq!(update_streak(&mut lost, &idle), 0);
+        assert_eq!(update_streak(&mut lost, &running(1)), 1);
+    }
 }

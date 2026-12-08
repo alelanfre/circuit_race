@@ -189,6 +189,40 @@ async fn each_client_ip_has_its_own_lost_streak() {
 }
 
 #[tokio::test]
+async fn client_overflow_keeps_active_streaks() {
+    use axum::extract::ConnectInfo;
+    let app = decision_api::app();
+    let post_from = |ip: [u8; 4], seq: u32, state: RunState| {
+        let app = app.clone();
+        async move {
+            let json = state_json(|s| {
+                s.seq = seq;
+                s.line_position = None;
+                s.state = state;
+            });
+            let mut req = Request::post("/v1/decide")
+                .header("content-type", "application/json")
+                .body(Body::from(json))
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(std::net::SocketAddr::from((ip, 40000))));
+            let (_, body) = send_to(app, req).await;
+            serde_json::from_slice::<Command>(&body).unwrap()
+        }
+    };
+    let car = [10, 0, 0, 1];
+    for seq in 0..u32::from(LOST_LINE_STOP_AFTER) - 1 {
+        post_from(car, seq, RunState::Running).await;
+    }
+    // Far more new clients than the tracking limit (a LAN scan).
+    for i in 0..100u8 {
+        post_from([10, 0, 1, i], 0, RunState::Idle).await;
+    }
+    let seq = u32::from(LOST_LINE_STOP_AFTER) - 1;
+    assert!(post_from(car, seq, RunState::Running).await.is_stop());
+}
+
+#[tokio::test]
 async fn out_of_range_fields_are_422() {
     let bad = [
         state_json(|s| s.sensor_count = MAX_SENSORS as u8 + 1),
