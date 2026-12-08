@@ -247,9 +247,16 @@ impl Controller {
         if self.sm.state() == RunState::Idle {
             self.calibration.observe(inputs.raw_sensors);
         }
+        // Until every sensor is calibrated, report no sensor data and no line:
+        // a position computed from a partly calibrated array means nothing.
         let mut sensors = [0u16; MAX_SENSORS];
         let n = self.calibration.normalize(inputs.raw_sensors, &mut sensors);
-        let line = line_position(&sensors[..n]);
+        let line = if self.calibration.is_valid() {
+            line_position(&sensors[..n])
+        } else {
+            sensors = [0; MAX_SENSORS];
+            None
+        };
 
         let car_state = CarState {
             version: PROTOCOL_VERSION,
@@ -310,6 +317,20 @@ mod tests {
         c.calibration_mut().observe(&[0; MAX_SENSORS]);
         c.calibration_mut().observe(&[1000; MAX_SENSORS]);
         c
+    }
+
+    #[test]
+    fn no_line_reported_while_calibration_invalid() {
+        let mut c = Controller::new(ControllerConfig::new(DUTY_MAX, 3));
+        // Only the left sensor sees a full span: the array is not calibrated.
+        let mut i = inputs(0, false, None);
+        i.raw_sensors = &[0, 500, 500];
+        c.step(&i);
+        i.raw_sensors = &[3000, 500, 500];
+        let out = c.step(&i);
+        assert!(!c.calibration().is_valid());
+        assert_eq!(out.car_state.line_position, None);
+        assert_eq!(out.car_state.sensors, [0; MAX_SENSORS]);
     }
 
     #[test]

@@ -23,9 +23,13 @@ pub const POSITION_MAX: i16 = 1000;
 pub const LINE_DETECT_THRESHOLD: u16 = 300;
 
 /// Minimum raw span (max - min) for a sensor to count as calibrated. Below
-/// this the sensor never saw both surface and line. 12-bit ADC counts; 100 is
-/// ~2.5 % of full scale.
-pub const MIN_CALIBRATION_SPAN: u16 = 100;
+/// this the sensor never saw both surface and line. 12-bit ADC counts; 1000
+/// is ~25 % of full scale. It must stay well above what noise alone produces:
+/// on the bench a floating (disconnected) ADC1 pin swings ~700 counts within
+/// a few hundred samples, so a smaller value would let a loose sensor wire
+/// pass the START calibration gate. Unverified against the real IR array
+/// until the bench test: lower it only if a real sensor cannot reach it.
+pub const MIN_CALIBRATION_SPAN: u16 = 1000;
 
 /// Per-sensor min/max calibration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,7 +181,8 @@ mod tests {
 
         c.observe(&[1000 + MIN_CALIBRATION_SPAN]);
         assert!(c.is_valid());
-        c.normalize(&[1050], &mut out);
+        // Midpoint of the calibrated range normalizes to half scale.
+        c.normalize(&[1000 + MIN_CALIBRATION_SPAN / 2], &mut out);
         assert_eq!(out, [500]);
     }
 
