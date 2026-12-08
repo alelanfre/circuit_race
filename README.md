@@ -39,7 +39,7 @@ The philosophy: build the brain small, test it safely, and design the architectu
 
 - `crates/core/` (crate `circuit-race-core`): `no_std` control logic (state machine, input mapping, watchdog, line position, protocol). Tested on the host with `cargo test`.
 - `firmware/`: ESP32-S3 firmware (esp-hal, bare-metal, `no_std`). Not a workspace member; built with the ESP Rust toolchain.
-- `decision-api/`: axum Decision API. `POST /v1/decide` takes the car state and returns a command; `GET /health` is a liveness check.
+- `decision-api/`: axum Decision API. `POST /v1/decide` takes the car state and returns a command; `GET /health` is a liveness check. An optional LLM strategist (OpenRouter, enabled by `OPENROUTER_API_KEY`) retunes the policy every few seconds; see SOFTWARE.md.
 
 Documentation:
 

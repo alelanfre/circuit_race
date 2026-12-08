@@ -35,6 +35,7 @@ Status notes: "code done" means the software is written and its logic is covered
 - [x] Protocol v2: `CarState` carries `car_id`, `uptime_ms`, `stop_reason`, `watchdog`, `calibrated`, `last_cmd_seq` and a nullable `battery_mv`; the API keeps its line-lost count per `car_id`; the firmware agent link is non-blocking (`send`/`poll`) (code done, host-tested).
 - [ ] Agent client in firmware: POST sensor state, receive speed command. Only a local stub agent exists so far (speed 300 while the line is seen, STOP after 3 snapshots without it); the WiFi client is open.
 - [x] USB serial bridge (`firmware` feature `serial-agent` + `tools/serial-bridge`): car and Decision API exchange states and commands end to end without WiFi (bench-verified: 20 Hz, ~1 ms round trip).
+- [x] Optional LLM strategist: every 5 s an OpenRouter model (default `perplexity/sonar`) retunes the policy parameters from a telemetry window, clamped to fixed safety limits; per-cycle decisions stay local (code done, tested against a mock; never run against the real API yet).
 - [ ] End-to-end: first autonomous lap on a simple taped track.
 - [ ] Latency measurement and watchdog tuning.
 
