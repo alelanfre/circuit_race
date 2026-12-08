@@ -72,6 +72,7 @@ async fn decide_line_lost_stops() {
     assert_eq!(status, StatusCode::OK);
     let cmd: Command = serde_json::from_slice(&body).unwrap();
     assert_eq!(cmd.speed, 0);
+    assert!(cmd.is_stop());
 }
 
 #[tokio::test]
@@ -173,7 +174,7 @@ async fn device_codec_round_trip_worst_case() {
     assert!(!cmd.is_stop());
 }
 
-/// Lost line (`null` position) encoded by the device codec yields speed 0.
+/// Lost line (`null` position) encoded by the device codec yields speed 0 + STOP.
 #[tokio::test]
 async fn device_codec_lost_line_stops() {
     let state = CarState {
@@ -187,4 +188,5 @@ async fn device_codec_lost_line_stops() {
     assert_eq!(status, StatusCode::OK);
     let cmd = decode_command(&body).unwrap();
     assert_eq!((cmd.seq, cmd.speed), (7, 0));
+    assert!(cmd.is_stop());
 }

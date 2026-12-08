@@ -79,7 +79,7 @@ cargo run -p decision-api
 - `GET /health` returns `ok`.
 - `POST /v1/decide` takes a car state and returns a command.
 
-Policy (`decision-api/src/policy.rs`): `|line_position| <= 250` gives speed 800, off-center gives 400, line lost (`null`) gives 0.
+Policy (`decision-api/src/policy.rs`): `|line_position| <= 250` gives speed 800, off-center gives 400, line lost (`null`) gives 0 with the STOP flag (the car goes to STOPPED and needs a physical START).
 
 bash (Linux, macOS, Git Bash):
 

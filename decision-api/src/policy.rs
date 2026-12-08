@@ -16,7 +16,7 @@
 //! slow or unreachable, the car's onboard watchdog holds the last valid speed
 //! and then ramps down to zero, so this module does not need timeouts.
 
-use circuit_race_core::protocol::{CarState, Command};
+use circuit_race_core::protocol::{flags, CarState, Command};
 
 /// Speed when the line is centered (`|position| <= CENTER_BAND`).
 /// 800 of 1000 leaves headroom for the watchdog and for battery sag.
@@ -34,15 +34,18 @@ pub const CENTER_BAND: i16 = 250;
 /// Never panics for any input. `unsigned_abs` is used instead of `abs` so
 /// that `i16::MIN` cannot overflow.
 pub fn decide(state: &CarState) -> Command {
-    let speed = match state.line_position {
-        Some(p) if p.unsigned_abs() <= CENTER_BAND.unsigned_abs() => FAST_SPEED,
-        Some(_) => SLOW_SPEED,
-        None => 0,
+    // Line lost: speed 0 AND the STOP flag, so the car leaves RUNNING and needs
+    // a physical START. Speed 0 alone would keep it RUNNING and let it drive off
+    // by itself as soon as the line reappears (e.g. when put back on the track).
+    let (speed, flags) = match state.line_position {
+        Some(p) if p.unsigned_abs() <= CENTER_BAND.unsigned_abs() => (FAST_SPEED, 0),
+        Some(_) => (SLOW_SPEED, 0),
+        None => (0, flags::STOP),
     };
     Command {
         seq: state.seq,
         speed,
-        flags: 0,
+        flags,
     }
 }
 
@@ -94,7 +97,9 @@ mod tests {
 
     #[test]
     fn lost_line_stops() {
-        assert_eq!(decide(&at(None)).speed, 0);
+        let cmd = decide(&at(None));
+        assert_eq!(cmd.speed, 0);
+        assert!(cmd.is_stop());
     }
 
     #[test]
@@ -105,13 +110,12 @@ mod tests {
     }
 
     #[test]
-    fn flags_are_clear_and_never_stop() {
+    fn flags_are_clear_while_line_is_seen() {
         let inputs = [
             at(Some(0)),
             at(Some(251)),
             at(Some(i16::MIN)),
             at(Some(i16::MAX)),
-            at(None),
         ];
         for state in inputs {
             let cmd = decide(&state);
