@@ -36,7 +36,9 @@ pub struct TelemetryWindow {
     /// seen; `None` if there were none.
     pub mean_abs_line_position: Option<u32>,
     /// Mean speed reported by the car (`CarState::speed`, applied after its
-    /// watchdog, 0..=1000) over RUNNING snapshots; `None` if there were none.
+    /// watchdog and throttle shaping, so it lags the command while
+    /// accelerating; 0..=1000) over RUNNING snapshots; `None` if there were
+    /// none.
     pub mean_speed: Option<u32>,
 }
 

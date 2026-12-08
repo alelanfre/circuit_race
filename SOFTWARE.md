@@ -13,7 +13,8 @@ crates/core/src/          (circuit-race-core, no_std, zero heap)
   state.rs        State machine IDLE -> RUNNING -> STOPPED, with stop reasons
   watchdog.rs     Hold-then-ramp speed watchdog (HOLD_CYCLES, RAMP_CYCLES)
   line.rs         Calibration + weighted-average line position (None when lost)
-  motor.rs        Speed 0..=1000 -> PWM duty, clamped, forward-only
+  motor.rs        Speed 0..=1000 -> PWM duty, clamped, forward-only (plain and with minimum duty)
+  throttle.rs     Throttle shaping: acceleration limit, minimum effective duty
   protocol.rs     CarState / Command JSON types (serde, PROTOCOL_VERSION 1)
   control.rs      Controller::step: the main loop body minus hardware
   start_refusal.rs RefusalReason: why a START press was refused (log text)
@@ -34,7 +35,7 @@ Runs at 20 Hz (`CONTROL_PERIOD_MS = 50`):
 
 1. Read button, IR sensors and battery (battery is not fitted yet, reads as unknown).
 2. `Controller::step(inputs)`, where inputs include the command received since the last cycle.
-3. `motor.set_duty(out.duty)`.
+3. `motor.set_duty(out.duty)`. `out.duty` comes from the shaped speed (see "Throttle shaping"), not straight from the agent command.
 4. `agent.send(&out.car_state)` queues the snapshot; the next cycle starts with `agent.poll()`, which returns the newest reply received (non-blocking).
 5. Log status about once per second (every 20 cycles).
 
@@ -49,6 +50,8 @@ Highest first:
 3. Agent STOP flag: STOPPED (reason `AgentStop`).
 4. Watchdog expiry: STOPPED (reason `AgentTimeout`); needs a physical START.
 5. Agent speed.
+
+After these steps the watchdog's speed goes through throttle shaping (see "Throttle shaping"). Shaping never overrides the precedence above: any cut (states other than RUNNING after the steps) resets the shaper to 0 in the same cycle.
 
 Sequence rules (`crates/core/src/control.rs`):
 
@@ -87,6 +90,18 @@ On a missed or late agent command:
 3. Then the watchdog is Expired and the car goes to STOPPED (`AgentTimeout`) until a physical START.
 
 Physical STOP and brownout cut the motor with no ramp, in the cycle where they are detected (a STOP press is detected on the first LOW sample, 0-50 ms, see above). Rationale and history: [issues.md](issues.md).
+
+## Throttle shaping
+
+`crates/core/src/throttle.rs`, settings in `ControllerConfig::throttle` (`ThrottleConfig`), applied in `Controller::step` after the watchdog. The firmware prints both values once at boot (`throttle: accel=... min_duty=...`).
+
+- Acceleration limit `accel_per_cycle`, default `ACCEL_PER_CYCLE = 100` speed units per cycle: 0 to 1000 in 10 cycles (0.5 s at 20 Hz). It limits the motor inrush current (which sags the battery) and wheel slip on launch. `0` means no limit.
+- The applied speed rises only on a cycle with a fresh accepted agent command. While the agent is silent (watchdog holding or ramping) it can only hold or drop: the car never keeps accelerating on a stale command, and the watchdog ramp-down is never slowed (the applied speed is always at or below the watchdog's speed). A single lost reply therefore pauses the ramp-up for one cycle.
+- Deceleration is immediate: the applied speed drops to the target at once.
+- Every cut (physical STOP, agent STOP, brownout, watchdog expiry, refused START, any state other than RUNNING) resets the shaper: applied speed and duty are 0 in the same cycle, and the next START ramps from 0.
+- Minimum effective duty `min_duty_permille`, default `MIN_DUTY_PERMILLE = 0`: speeds 1..=1000 map linearly onto `min_duty..=duty_max` with `min_duty = duty_max * min_duty_permille / 1000`; speed 0 is always duty 0 (`motor::speed_to_duty_min`). With 0 the mapping is the plain `speed_to_duty`. **Not calibrated yet:** measure on the bench, with the real motor under load, the lowest duty at which the wheels turn reliably, then set it (see [issues.md](issues.md), "Minimum motor duty not calibrated").
+
+`ControlOutput::speed` and `CarState.speed` report the shaped (applied) speed, so they lag the commanded speed while accelerating.
 
 ## Safety: hardware watchdog and panic
 
@@ -129,7 +144,7 @@ CarState fields (v2):
 | `calibrated` | every IR sensor calibrated; while `false`, START is refused, `sensors` are 0 and `line_position` is `null`, and the policy answers 0 without STOP |
 | `line_position` | -1000..=1000, `null` when the line is lost or not calibrated |
 | `sensors`, `sensor_count` | normalized readings 0..=1000, left to right |
-| `speed` | speed applied after the watchdog, 0..=1000 |
+| `speed` | speed actually applied (after the watchdog and throttle shaping; lags the command while accelerating), 0..=1000 |
 | `last_cmd_seq` | `seq` of the last speed command accepted since START, `null` before the first one |
 | `battery_mv` | logic battery in mV, `null` when not measured |
 

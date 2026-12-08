@@ -50,3 +50,12 @@ Residual: a tap shorter than one control period (50 ms) that falls between two s
 `Calibration` (`crates/core/src/line.rs`) records min/max only while IDLE and only widens. The car enters IDLE only at boot, so a reading spike (reflection, the car held off the track) skews min/max for the whole session until a reboot, and `line_position` may stay `None`.
 
 **Options:** reset on a long button press while not RUNNING; or recalibrate while STOPPED; or reject single-sample outliers. Pick one after the bench test of the IR array.
+
+## Minimum motor duty not calibrated
+
+**Status:** OPEN (needs the real motor on the bench)
+**Priority:** medium
+
+A DC motor does not turn below some duty: with a plain linear mapping, low agent speeds produce a duty that only heats the motor and the car does not move. `ThrottleConfig::min_duty_permille` (`crates/core/src/throttle.rs`, mapping in `motor::speed_to_duty_min`) maps speeds 1..=1000 onto `min_duty..=duty_max`, but its default is `MIN_DUTY_PERMILLE = 0` (no change in behaviour) because the value depends on the motor, the gearing, the battery and the load.
+
+**To do:** with the motor wired and the wheels on the track (loaded, not spinning in the air), raise the duty from 0 until the car starts moving reliably from standstill, repeat a few times, add a small margin, and set `min_duty_permille` to that duty in permille of `duty_max`. Also check that the acceleration limit (`accel_per_cycle = 100`) gives a launch without wheel slip and without a brownout dip.

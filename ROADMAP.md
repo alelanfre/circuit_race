@@ -21,6 +21,7 @@ Status notes: "code done" means the software is written and its logic is covered
 
 - [x] Button pin-to-ground = START/STOP events in firmware (code done, host-tested; GPIO13 pull-up bench-verified, button not wired yet: `hw_inputs` reports SKIP).
 - [x] State machine: IDLE -> RUNNING -> STOPPED (code done, host-tested).
+- [x] Throttle shaping: acceleration limit (default 100/cycle, 0 to full in 0.5 s, only on fresh commands), immediate deceleration, reset to 0 on every cut, optional minimum effective duty (code done, host-tested; minimum duty still 0 until calibrated with the real motor, see issues.md).
 - [x] Safety: speed watchdog holds the last speed for 300 ms, ramps to zero over 500 ms, then stays stopped until a physical START (code done, host-tested; bench test pending). Physical STOP and brownout cut the motor with no ramp (STOP acts on the first 50 ms button sample). Hardware watchdog 200 ms and motor-off reset on panic bench-verified with `hw_watchdog` and `hw_panic`; speed watchdog on a real motor still pending.
 
 ## Milestone 3 - Sensor fusion
