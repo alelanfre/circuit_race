@@ -1,8 +1,10 @@
 name: CI
 
+# Push only on main: feature branches are covered by their pull request, so
+# each commit runs once (two runs doubled the GitHub API calls made by espup).
 on:
   push:
-    branches: [main, 'feature/**']
+    branches: [main]
   pull_request:
 
 # Read-only token: CI only builds and tests, it never publishes or deploys.
@@ -56,6 +58,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: esp-rs/xtensa-toolchain@v1.6
+        env:
+          # espup queries the GitHub API for the toolchain release; without a
+          # token the anonymous rate limit (60/h per runner IP) can fail the job.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           default: true
           buildtargets: esp32s3
