@@ -16,6 +16,7 @@ crates/core/src/          (circuit-race-core, no_std, zero heap)
   motor.rs        Speed 0..=1000 -> PWM duty, clamped, forward-only
   protocol.rs     CarState / Command JSON types (serde, PROTOCOL_VERSION 1)
   control.rs      Controller::step: the main loop body minus hardware
+  start_refusal.rs RefusalReason: why a START press was refused (log text)
 firmware/src/             (not in the workspace)
   main.rs         Init, 20 Hz loop, ~1 Hz status log
   pins.rs         Single source of pin constants
@@ -44,7 +45,7 @@ The firmware boots in IDLE with motor duty 0.
 Highest first:
 
 1. Brownout: only while RUNNING, battery below `BROWNOUT_MV` (3300 mV). Immediate cut, STOPPED.
-2. Physical button: while RUNNING the first LOW sample is a STOP (see "State machine and button") and the motor is cut in that same cycle, with no ramp; START re-arms the watchdog and sets the sequence session floor. A START is refused while a measured battery is below `BROWNOUT_MV`, and while the IR calibration is not valid yet (sweep the sensors over line and background first).
+2. Physical button: while RUNNING the first LOW sample is a STOP (see "State machine and button") and the motor is cut in that same cycle, with no ramp; START re-arms the watchdog and sets the sequence session floor. A START is refused while a measured battery is below `BROWNOUT_MV`, and while the IR calibration is not valid yet (sweep the sensors over line and background first). The reason is reported in `ControlOutput::refused` and logged on the serial port as `START refused: <reason>` once per debounced press.
 3. Agent STOP flag: STOPPED (reason `AgentStop`).
 4. Watchdog expiry: STOPPED (reason `AgentTimeout`); needs a physical START.
 5. Agent speed.
