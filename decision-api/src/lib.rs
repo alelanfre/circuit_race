@@ -103,6 +103,11 @@ const REBOOT_GAP: Duration = Duration::from_secs(1);
 /// boot; 100 snapshots = 5 s) even if it comes back within [`REBOOT_GAP`].
 const REBOOT_SEQ_WINDOW: u32 = 100;
 
+/// Minimum silence before a restarted seq counts as a reboot. A racing car
+/// updates every 50 ms, so a late retry arrives with a recent `updated`; a
+/// reboot (panic or hardware watchdog) leaves at least ~300 ms of silence.
+const REBOOT_MIN_SILENCE: Duration = Duration::from_millis(200);
+
 /// Line-lost streaks per client IP (`None` = client address unknown).
 type Streaks = HashMap<Option<IpAddr>, LostStreak>;
 
@@ -145,11 +150,12 @@ fn update_streak(lost: &mut LostStreak, state: &CarState, now: Instant) -> u16 {
     let newer = lost
         .last_seq
         .is_none_or(|last| (1..=u32::MAX / 2).contains(&state.seq.wrapping_sub(last)));
-    let restarted_seq = lost.last_seq.is_some_and(|last| {
-        state.seq < REBOOT_SEQ_WINDOW && last >= state.seq.saturating_add(REBOOT_SEQ_WINDOW)
-    });
-    let rebooted = state.state != RunState::Running
-        && (restarted_seq || now.saturating_duration_since(lost.updated) >= REBOOT_GAP);
+    let silence = now.saturating_duration_since(lost.updated);
+    let restarted_seq = silence >= REBOOT_MIN_SILENCE
+        && lost.last_seq.is_some_and(|last| {
+            state.seq < REBOOT_SEQ_WINDOW && last >= state.seq.saturating_add(REBOOT_SEQ_WINDOW)
+        });
+    let rebooted = state.state != RunState::Running && (restarted_seq || silence >= REBOOT_GAP);
     if !newer && !rebooted {
         return lost.count;
     }
@@ -279,6 +285,16 @@ mod tests {
         let soon = t + Duration::from_millis(300);
         assert_eq!(update_streak(&mut lost, &idle(0), soon), 0);
         assert_eq!(update_streak(&mut lost, &running(1), soon), 1);
+    }
+
+    #[test]
+    fn very_late_early_idle_retry_is_not_a_reboot() {
+        let t = Instant::now();
+        let mut lost = LostStreak::new(t);
+        update_streak(&mut lost, &running(199), t);
+        update_streak(&mut lost, &running(200), t);
+        let soon = t + Duration::from_millis(50);
+        assert_eq!(update_streak(&mut lost, &idle(50), soon), 2);
     }
 
     #[test]
