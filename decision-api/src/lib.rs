@@ -75,19 +75,36 @@ fn version_warn_due() -> bool {
     true
 }
 
-/// Line-lost streak and the seq of the last snapshot that changed it.
-#[derive(Debug, Default)]
+/// Line-lost streak, the seq of the last snapshot that changed it and when.
+#[derive(Debug)]
 struct LostStreak {
     count: u16,
     last_seq: Option<u32>,
+    updated: Instant,
 }
+
+impl LostStreak {
+    fn new(now: Instant) -> Self {
+        Self {
+            count: 0,
+            last_seq: None,
+            updated: now,
+        }
+    }
+}
+
+/// An older non-RUNNING snapshot arriving this long after the last accepted
+/// one means the car rebooted (seq restarts at 0); a boot plus the IR sweep
+/// takes well over a second. Within it, it is a late retry and is ignored.
+const REBOOT_GAP: Duration = Duration::from_secs(1);
 
 /// Line-lost streaks per client IP (`None` = client address unknown).
 type Streaks = HashMap<Option<IpAddr>, LostStreak>;
 
 /// Bound on tracked clients: a LAN with a few cars never gets near it. Past
-/// it a new client evicts one entry with no streak in progress; if every
-/// entry has one, the new client is served without being tracked.
+/// it a new client evicts the least recently updated entry with no streak in
+/// progress, or, if every entry has one, the least recently updated of all
+/// (a client that went away mid-streak), so a new car is always tracked.
 const MAX_TRACKED_CLIENTS: usize = 64;
 
 /// Build the HTTP router. Each router has its own line-lost streak counters.
@@ -108,29 +125,31 @@ fn in_range(state: &CarState) -> bool {
         && state.speed <= SPEED_MAX
 }
 
-/// Apply one snapshot to `lost` and return the streak to decide with.
+/// Apply one snapshot, received at `now`, to `lost` and return the streak to
+/// decide with.
 ///
-/// A snapshot that is not RUNNING resets the streak and the seq baseline (a
-/// rebooted car starts IDLE with seq 0). A RUNNING snapshot counts only if
-/// its seq is newer than the last one (serial arithmetic, as on the car):
-/// retries and late out-of-order snapshots leave the streak unchanged.
-fn update_streak(lost: &mut LostStreak, state: &CarState) -> u16 {
-    if state.state != RunState::Running {
-        lost.count = 0;
-        lost.last_seq = Some(state.seq);
-        return 0;
-    }
+/// Only snapshots newer than the last accepted one count (serial arithmetic,
+/// as on the car): retries and late out-of-order snapshots leave the streak
+/// unchanged. A newer RUNNING snapshot without the line adds one, any other
+/// newer snapshot resets it. Exception: an older non-RUNNING snapshot more
+/// than [`REBOOT_GAP`] after the last accepted one is a rebooted car (seq
+/// restarted at 0) and resets the streak and the seq baseline.
+fn update_streak(lost: &mut LostStreak, state: &CarState, now: Instant) -> u16 {
     let newer = lost
         .last_seq
         .is_none_or(|last| (1..=u32::MAX / 2).contains(&state.seq.wrapping_sub(last)));
-    if newer {
-        lost.count = if state.line_position.is_none() {
-            lost.count.saturating_add(1)
-        } else {
-            0
-        };
-        lost.last_seq = Some(state.seq);
+    let rebooted = state.state != RunState::Running
+        && now.saturating_duration_since(lost.updated) >= REBOOT_GAP;
+    if !newer && !rebooted {
+        return lost.count;
     }
+    lost.count = if state.state == RunState::Running && state.line_position.is_none() {
+        lost.count.saturating_add(1)
+    } else {
+        0
+    };
+    lost.last_seq = Some(state.seq);
+    lost.updated = now;
     lost.count
 }
 
@@ -165,19 +184,20 @@ async fn decide(
         // A poisoned lock only means another request panicked; the counters
         // are still plain numbers, so keep using them.
         let mut streaks = streaks.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
         if streaks.len() >= MAX_TRACKED_CLIENTS && !streaks.contains_key(&client) {
-            let idle = streaks.iter().find(|(_, s)| s.count == 0).map(|(k, _)| *k);
-            if let Some(key) = idle {
+            let oldest = streaks
+                .iter()
+                .min_by_key(|(_, s)| (s.count > 0, s.updated))
+                .map(|(k, _)| *k);
+            if let Some(key) = oldest {
                 streaks.remove(&key);
             }
         }
-        let mut untracked = LostStreak::default();
-        let lost = if streaks.len() < MAX_TRACKED_CLIENTS || streaks.contains_key(&client) {
-            streaks.entry(client).or_default()
-        } else {
-            &mut untracked
-        };
-        update_streak(lost, &state)
+        let lost = streaks
+            .entry(client)
+            .or_insert_with(|| LostStreak::new(now));
+        update_streak(lost, &state, now)
     };
     let cmd = policy::decide(&state, streak);
     tracing::debug!(
@@ -202,24 +222,42 @@ mod tests {
         }
     }
 
+    fn idle(seq: u32) -> CarState {
+        CarState {
+            seq,
+            ..CarState::default()
+        }
+    }
+
     #[test]
     fn late_older_snapshot_does_not_advance_streak() {
-        let mut lost = LostStreak::default();
-        assert_eq!(update_streak(&mut lost, &running(10)), 1);
-        assert_eq!(update_streak(&mut lost, &running(11)), 2);
-        assert_eq!(update_streak(&mut lost, &running(10)), 2);
-        assert_eq!(update_streak(&mut lost, &running(12)), 3);
+        let t = Instant::now();
+        let mut lost = LostStreak::new(t);
+        assert_eq!(update_streak(&mut lost, &running(10), t), 1);
+        assert_eq!(update_streak(&mut lost, &running(11), t), 2);
+        assert_eq!(update_streak(&mut lost, &running(10), t), 2);
+        assert_eq!(update_streak(&mut lost, &running(12), t), 3);
+    }
+
+    #[test]
+    fn late_idle_retry_does_not_reset_running_streak() {
+        let t = Instant::now();
+        let mut lost = LostStreak::new(t);
+        update_streak(&mut lost, &idle(9), t);
+        update_streak(&mut lost, &running(10), t);
+        update_streak(&mut lost, &running(11), t);
+        let soon = t + Duration::from_millis(100);
+        assert_eq!(update_streak(&mut lost, &idle(9), soon), 2);
+        assert_eq!(update_streak(&mut lost, &running(12), soon), 3);
     }
 
     #[test]
     fn idle_snapshot_resets_seq_baseline_after_reboot() {
-        let mut lost = LostStreak::default();
-        update_streak(&mut lost, &running(500));
-        let idle = CarState {
-            seq: 0,
-            ..CarState::default()
-        };
-        assert_eq!(update_streak(&mut lost, &idle), 0);
-        assert_eq!(update_streak(&mut lost, &running(1)), 1);
+        let t = Instant::now();
+        let mut lost = LostStreak::new(t);
+        update_streak(&mut lost, &running(500), t);
+        let later = t + REBOOT_GAP;
+        assert_eq!(update_streak(&mut lost, &idle(0), later), 0);
+        assert_eq!(update_streak(&mut lost, &running(1), later), 1);
     }
 }

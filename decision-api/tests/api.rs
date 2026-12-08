@@ -223,6 +223,40 @@ async fn client_overflow_keeps_active_streaks() {
 }
 
 #[tokio::test]
+async fn new_car_is_tracked_when_every_entry_has_a_streak() {
+    use axum::extract::ConnectInfo;
+    let app = decision_api::app();
+    let post_from = |ip: [u8; 4], seq: u32| {
+        let app = app.clone();
+        async move {
+            let json = state_json(|s| {
+                s.seq = seq;
+                s.line_position = None;
+                s.state = RunState::Running;
+            });
+            let mut req = Request::post("/v1/decide")
+                .header("content-type", "application/json")
+                .body(Body::from(json))
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(std::net::SocketAddr::from((ip, 40000))));
+            let (_, body) = send_to(app, req).await;
+            serde_json::from_slice::<Command>(&body).unwrap()
+        }
+    };
+    // Fill the table: 64 clients that lost the line once and went away.
+    for i in 0..64u8 {
+        post_from([10, 0, 2, i], 0).await;
+    }
+    let car = [10, 0, 3, 1];
+    for seq in 0..u32::from(LOST_LINE_STOP_AFTER) - 1 {
+        assert!(!post_from(car, seq).await.is_stop());
+    }
+    let seq = u32::from(LOST_LINE_STOP_AFTER) - 1;
+    assert!(post_from(car, seq).await.is_stop());
+}
+
+#[tokio::test]
 async fn out_of_range_fields_are_422() {
     let bad = [
         state_json(|s| s.sensor_count = MAX_SENSORS as u8 + 1),
