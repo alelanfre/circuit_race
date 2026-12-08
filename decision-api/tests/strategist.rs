@@ -115,7 +115,7 @@ fn assert_no_key(err: &StrategistError) {
 #[tokio::test]
 async fn success_updates_params_and_sends_key_and_model() {
     let (mock, cfg) = start(Reply::Content(
-        r#"{"fast_speed":900,"slow_speed":450,"center_band":300}"#.into(),
+        r#"{"fast_speed":900,"slow_speed":450,"center_band":300,"derivative_gain":150}"#.into(),
     ))
     .await;
     let params = shared();
@@ -125,6 +125,7 @@ async fn success_updates_params_and_sends_key_and_model() {
         slow_speed: 450,
         center_band: 300,
         lost_line_stop_after: 3,
+        derivative_gain: 150,
     };
     assert_eq!(
         outcome,
@@ -149,13 +150,16 @@ async fn success_updates_params_and_sends_key_and_model() {
 #[tokio::test]
 async fn out_of_range_values_are_clamped() {
     let (_mock, cfg) = start(Reply::Content(
-        r#"{"fast_speed":2500,"slow_speed":3000,"center_band":5}"#.into(),
+        r#"{"fast_speed":2500,"slow_speed":3000,"center_band":5,"derivative_gain":9999}"#.into(),
     ))
     .await;
     let params = shared();
     run(&cfg, &params).await.unwrap();
     let p = current(&params);
-    assert_eq!((p.fast_speed, p.slow_speed, p.center_band), (900, 900, 50));
+    assert_eq!(
+        (p.fast_speed, p.slow_speed, p.center_band, p.derivative_gain),
+        (900, 900, 50, 300)
+    );
     assert!(p.is_valid());
 }
 
@@ -169,6 +173,8 @@ async fn json_wrapped_in_text_still_parses() {
     run(&cfg, &params).await.unwrap();
     let p = current(&params);
     assert_eq!((p.fast_speed, p.slow_speed, p.center_band), (700, 350, 200));
+    // No derivative_gain in the answer: the current (default) gain stays.
+    assert_eq!(p.derivative_gain, PolicyParams::default().derivative_gain);
 }
 
 #[tokio::test]

@@ -37,6 +37,10 @@
 //! Line-lost streak: the router keeps one counter of consecutive RUNNING
 //! snapshots without the line per `car_id` (protocol v2), reset when the line
 //! is seen or the car is not RUNNING. See [`policy::LOST_LINE_STOP_AFTER`].
+//! The same per-car entry remembers the last seen line position (and its
+//! car uptime) so the policy can penalize fast outward motion; that history
+//! is dropped on line loss, reboot and non-RUNNING snapshots, and retries
+//! never advance it. See [`policy::outward_rate_per_sec`].
 //!
 //! Policy parameters live in a shared [`SharedParams`] (defaults unless the
 //! optional [`strategist`] changes them) and every decision is recorded in a
@@ -115,14 +119,20 @@ fn warn_due(last: &Mutex<Option<Instant>>) -> bool {
     true
 }
 
-/// Line-lost streak, the seq and uptime of the last snapshot that changed it,
-/// and when.
+/// Per-car tracking: the line-lost streak, the seq and uptime of the last
+/// accepted snapshot, when it arrived, and the last seen line position
+/// with its car uptime (the derivative history; `None` after line loss,
+/// reboot or a non-RUNNING snapshot) plus the outward rate computed for
+/// the last accepted snapshot, so a retry gets the same command.
 #[derive(Debug)]
 struct LostStreak {
     count: u16,
     last_seq: Option<u32>,
     last_uptime_ms: Option<u32>,
     updated: Instant,
+    last_line_position: Option<i16>,
+    last_line_uptime_ms: Option<u32>,
+    last_outward_rate: u32,
 }
 
 impl LostStreak {
@@ -132,8 +142,19 @@ impl LostStreak {
             last_seq: None,
             last_uptime_ms: None,
             updated: now,
+            last_line_position: None,
+            last_line_uptime_ms: None,
+            last_outward_rate: 0,
         }
     }
+}
+
+/// What one snapshot contributed: the streak and outward rate to decide
+/// with. Retries and late snapshots repeat the previous values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SnapshotUpdate {
+    lost_streak: u16,
+    outward_rate_per_sec: u32,
 }
 
 /// An older non-RUNNING snapshot arriving this long after the last accepted
@@ -295,17 +316,27 @@ fn in_range(state: &CarState) -> bool {
             || (state.line_position.is_none() && state.sensors == [0; MAX_SENSORS]))
 }
 
-/// Apply one snapshot, received at `now`, to `lost` and return the streak to
-/// decide with.
+/// Apply one snapshot, received at `now`, to `lost` and return the streak
+/// and outward line rate to decide with.
 ///
 /// Only snapshots newer than the last accepted one count (serial arithmetic,
 /// as on the car): retries and late out-of-order snapshots leave the streak
-/// unchanged. A newer RUNNING snapshot without the line adds one, any other
-/// newer snapshot resets it. Exception: an older non-RUNNING snapshot more
-/// than [`REBOOT_GAP`] after the last accepted one, or with a seq that has
-/// clearly restarted (see [`REBOOT_SEQ_WINDOW`]), is a rebooted car and
-/// resets the streak and the seq baseline.
-fn update_streak(lost: &mut LostStreak, state: &CarState, now: Instant) -> u16 {
+/// and the derivative history unchanged and repeat the previous rate, so a
+/// retry is answered with the same command. A newer RUNNING snapshot
+/// without the line adds one to the streak, any other newer snapshot resets
+/// it. Exception: an older non-RUNNING snapshot more than [`REBOOT_GAP`]
+/// after the last accepted one, or with a seq that has clearly restarted
+/// (see [`REBOOT_SEQ_WINDOW`]), is a rebooted car and resets the streak, the
+/// seq baseline and the derivative history.
+///
+/// The outward rate compares the seen position with the previous accepted
+/// RUNNING one over the car-uptime gap between them (the car's own clock,
+/// so network jitter does not distort it; dropped snapshots simply make a
+/// longer, averaged gap). It is 0 for the first seen position, after line
+/// loss or a non-RUNNING snapshot, and when the gap is stale (see
+/// [`policy::DERIVATIVE_MAX_GAP_MS`], which also covers an uptime that went
+/// backwards without a detected reboot).
+fn update_streak(lost: &mut LostStreak, state: &CarState, now: Instant) -> SnapshotUpdate {
     let newer = lost
         .last_seq
         .is_none_or(|last| (1..=u32::MAX / 2).contains(&state.seq.wrapping_sub(last)));
@@ -323,17 +354,43 @@ fn update_streak(lost: &mut LostStreak, state: &CarState, now: Instant) -> u16 {
     let rebooted = state.state != RunState::Running
         && (uptime_went_back || restarted_seq || silence >= REBOOT_GAP);
     if !newer && !rebooted {
-        return lost.count;
+        return SnapshotUpdate {
+            lost_streak: lost.count,
+            outward_rate_per_sec: lost.last_outward_rate,
+        };
     }
     lost.count = if state.state == RunState::Running && state.line_position.is_none() {
         lost.count.saturating_add(1)
     } else {
         0
     };
+    // Derivative history: only a calibrated RUNNING snapshot with the line
+    // seen extends it; anything else (line lost, idle/stopped, reboot,
+    // uncalibrated) clears it, so reappearing positions start fresh.
+    let seen = if state.state == RunState::Running && state.calibrated {
+        state.line_position
+    } else {
+        None
+    };
+    lost.last_outward_rate = match (seen, lost.last_line_position, lost.last_line_uptime_ms) {
+        (Some(position), Some(previous), Some(previous_uptime_ms)) if !rebooted => {
+            policy::outward_rate_per_sec(
+                previous,
+                position,
+                state.uptime_ms.wrapping_sub(previous_uptime_ms),
+            )
+        }
+        _ => 0,
+    };
+    lost.last_line_position = seen;
+    lost.last_line_uptime_ms = seen.map(|_| state.uptime_ms);
     lost.last_seq = Some(state.seq);
     lost.last_uptime_ms = Some(state.uptime_ms);
     lost.updated = now;
-    lost.count
+    SnapshotUpdate {
+        lost_streak: lost.count,
+        outward_rate_per_sec: lost.last_outward_rate,
+    }
 }
 
 async fn health() -> &'static str {
@@ -361,7 +418,7 @@ async fn decide(
     }
     // Copy the parameters out; the guard is dropped at the end of the line.
     let params = *app.params.read().unwrap_or_else(|e| e.into_inner());
-    let streak = {
+    let update = {
         let client = state.car_id;
         // A poisoned lock only means another request panicked; the counters
         // are still plain numbers, so keep using them.
@@ -386,13 +443,25 @@ async fn decide(
             update_streak(lost, &state, now)
         } else if state.state == RunState::Running && state.line_position.is_none() {
             // Untracked (table full of racing cars): fail safe, stop at once
-            // whatever the current threshold.
-            u16::MAX
+            // whatever the current threshold, and no derivative history.
+            SnapshotUpdate {
+                lost_streak: u16::MAX,
+                outward_rate_per_sec: 0,
+            }
         } else {
-            0
+            SnapshotUpdate {
+                lost_streak: 0,
+                outward_rate_per_sec: 0,
+            }
         }
     };
-    let cmd = policy::decide(&state, streak, &params);
+    let streak = update.lost_streak;
+    let cmd = policy::decide_with_outward_rate(
+        &state,
+        streak,
+        &params,
+        update.outward_rate_per_sec,
+    );
     app.telemetry
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -430,6 +499,19 @@ mod tests {
         }
     }
 
+    /// RUNNING snapshot with the line seen at `position`, car uptime
+    /// advancing one nominal cycle per seq.
+    fn seen(seq: u32, position: i16) -> CarState {
+        CarState {
+            seq,
+            uptime_ms: seq * 50,
+            line_position: Some(position),
+            state: RunState::Running,
+            calibrated: true,
+            ..CarState::default()
+        }
+    }
+
     #[test]
     fn constant_time_eq_matches_only_equal_slices() {
         assert!(constant_time_eq(b"abc", b"abc"));
@@ -454,10 +536,10 @@ mod tests {
     fn late_older_snapshot_does_not_advance_streak() {
         let t = Instant::now();
         let mut lost = LostStreak::new(t);
-        assert_eq!(update_streak(&mut lost, &running(10), t), 1);
-        assert_eq!(update_streak(&mut lost, &running(11), t), 2);
-        assert_eq!(update_streak(&mut lost, &running(10), t), 2);
-        assert_eq!(update_streak(&mut lost, &running(12), t), 3);
+        assert_eq!(update_streak(&mut lost, &running(10), t).lost_streak, 1);
+        assert_eq!(update_streak(&mut lost, &running(11), t).lost_streak, 2);
+        assert_eq!(update_streak(&mut lost, &running(10), t).lost_streak, 2);
+        assert_eq!(update_streak(&mut lost, &running(12), t).lost_streak, 3);
     }
 
     #[test]
@@ -468,8 +550,8 @@ mod tests {
         update_streak(&mut lost, &running(10), t);
         update_streak(&mut lost, &running(11), t);
         let soon = t + Duration::from_millis(100);
-        assert_eq!(update_streak(&mut lost, &idle(9), soon), 2);
-        assert_eq!(update_streak(&mut lost, &running(12), soon), 3);
+        assert_eq!(update_streak(&mut lost, &idle(9), soon).lost_streak, 2);
+        assert_eq!(update_streak(&mut lost, &running(12), soon).lost_streak, 3);
     }
 
     #[test]
@@ -478,8 +560,8 @@ mod tests {
         let mut lost = LostStreak::new(t);
         update_streak(&mut lost, &running(5000), t);
         let soon = t + Duration::from_millis(300);
-        assert_eq!(update_streak(&mut lost, &idle(0), soon), 0);
-        assert_eq!(update_streak(&mut lost, &running(1), soon), 1);
+        assert_eq!(update_streak(&mut lost, &idle(0), soon).lost_streak, 0);
+        assert_eq!(update_streak(&mut lost, &running(1), soon).lost_streak, 1);
     }
 
     #[test]
@@ -490,14 +572,14 @@ mod tests {
             uptime_ms: 7_500,
             ..running(150)
         };
-        assert_eq!(update_streak(&mut lost, &before, t), 1);
+        assert_eq!(update_streak(&mut lost, &before, t).lost_streak, 1);
         // 150 ms later, seq 120 (older, not < 100): only the uptime tells.
         let after = CarState {
             uptime_ms: 100,
             ..idle(120)
         };
         let soon = t + Duration::from_millis(150);
-        assert_eq!(update_streak(&mut lost, &after, soon), 0);
+        assert_eq!(update_streak(&mut lost, &after, soon).lost_streak, 0);
         assert_eq!(lost.last_seq, Some(120));
     }
 
@@ -508,7 +590,7 @@ mod tests {
         update_streak(&mut lost, &running(199), t);
         update_streak(&mut lost, &running(200), t);
         let soon = t + Duration::from_millis(50);
-        assert_eq!(update_streak(&mut lost, &idle(50), soon), 2);
+        assert_eq!(update_streak(&mut lost, &idle(50), soon).lost_streak, 2);
     }
 
     #[test]
@@ -517,7 +599,66 @@ mod tests {
         let mut lost = LostStreak::new(t);
         update_streak(&mut lost, &running(500), t);
         let later = t + REBOOT_GAP;
-        assert_eq!(update_streak(&mut lost, &idle(0), later), 0);
-        assert_eq!(update_streak(&mut lost, &running(1), later), 1);
+        assert_eq!(update_streak(&mut lost, &idle(0), later).lost_streak, 0);
+        assert_eq!(update_streak(&mut lost, &running(1), later).lost_streak, 1);
+    }
+
+    #[test]
+    fn outward_rate_tracks_seen_positions_per_snapshot() {
+        let t = Instant::now();
+        let mut lost = LostStreak::new(t);
+        // First seen position: no history, no penalty.
+        assert_eq!(update_streak(&mut lost, &seen(0, 250), t).outward_rate_per_sec, 0);
+        // 250 -> 500 in one cycle: fast outward motion.
+        assert_eq!(
+            update_streak(&mut lost, &seen(1, 500), t).outward_rate_per_sec,
+            5000
+        );
+        // Returning toward the center: never penalized.
+        assert_eq!(update_streak(&mut lost, &seen(2, 250), t).outward_rate_per_sec, 0);
+        // A retry repeats the previous rate instead of recomputing it.
+        let outward = update_streak(&mut lost, &seen(3, 500), t);
+        assert_eq!(outward.outward_rate_per_sec, 5000);
+        assert_eq!(update_streak(&mut lost, &seen(3, 500), t), outward);
+    }
+
+    #[test]
+    fn line_loss_and_non_running_clear_derivative_history() {
+        let t = Instant::now();
+        let mut lost = LostStreak::new(t);
+        update_streak(&mut lost, &seen(0, 0), t);
+        // Line lost, then reappearing far out: fresh start, no penalty for
+        // the jump across the lost episode.
+        let lost_snap = CarState {
+            uptime_ms: 50,
+            ..running(1)
+        };
+        update_streak(&mut lost, &lost_snap, t);
+        assert_eq!(update_streak(&mut lost, &seen(2, 900), t).outward_rate_per_sec, 0);
+        // Same after a non-RUNNING snapshot.
+        update_streak(&mut lost, &seen(3, 0), t);
+        update_streak(&mut lost, &idle(4), t);
+        assert_eq!(update_streak(&mut lost, &seen(5, 900), t).outward_rate_per_sec, 0);
+    }
+
+    #[test]
+    fn stale_gap_and_reboot_clear_derivative_history() {
+        let t = Instant::now();
+        let mut lost = LostStreak::new(t);
+        update_streak(&mut lost, &seen(0, 0), t);
+        // 1 s of car uptime later (dropped snapshots / long silence): the
+        // history is stale, so no penalty however far out the line is.
+        let mut late = seen(1, 900);
+        late.uptime_ms = 1000;
+        assert_eq!(update_streak(&mut lost, &late, t).outward_rate_per_sec, 0);
+        // Reboot: uptime back near zero on a non-RUNNING snapshot, then the
+        // first RUNNING position starts fresh.
+        let mut rebooted = idle(0);
+        rebooted.uptime_ms = 10;
+        let later = t + Duration::from_millis(300);
+        update_streak(&mut lost, &rebooted, later);
+        let mut first = seen(1, 900);
+        first.uptime_ms = 60;
+        assert_eq!(update_streak(&mut lost, &first, later).outward_rate_per_sec, 0);
     }
 }

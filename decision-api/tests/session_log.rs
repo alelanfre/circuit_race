@@ -96,6 +96,7 @@ async fn enabled_log_writes_valid_json_without_the_token() {
         assert_eq!(value["command"]["speed"], 800);
         assert_eq!(value["params"]["fast_speed"], 800);
         assert_eq!(value["params"]["lost_line_stop_after"], 3);
+        assert_eq!(value["params"]["derivative_gain"], 100);
         assert!(value["ts_unix_ms"].as_u64().is_some_and(|ts| ts > 0));
         // And the line round-trips as a typed record for the replay.
         let record: SessionRecord = serde_json::from_str(line).unwrap();
@@ -119,6 +120,8 @@ async fn unopenable_log_path_does_not_break_decide() {
 #[test]
 fn replay_summarizes_a_synthetic_log_with_a_malformed_line() {
     // Two cars, known speeds/gaps/stops, one malformed line in the middle.
+    // The records deliberately omit params.derivative_gain: logs written
+    // before the continuous policy must still replay (gain defaulted).
     let record = |ts: u64,
                   car_id: u32,
                   seq: u32,

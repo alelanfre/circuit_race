@@ -5,7 +5,8 @@
 //! The strategist never sits on the 20 Hz decision path: handlers only read a
 //! copy of the shared parameters. Every proposal is clamped to the policy's
 //! safety limits ([`PolicyParams::clamped`]); `lost_line_stop_after` is never
-//! changed by the model. On any failure (HTTP error, timeout, bad JSON,
+//! changed by the model, and `derivative_gain` only when the model proposes
+//! it (an answer without it keeps the current gain). On any failure (HTTP error, timeout, bad JSON,
 //! missing fields) the previous parameters stay in force.
 //!
 //! Secrets: the API key comes only from the environment, is sent only in the
@@ -49,14 +50,17 @@ const SYSTEM_PROMPT: &str = "You tune the driving policy of an autonomous \
 miniature line-following race car (Mini 4WD scale, no steering, one motor). \
 A fast local rule-based policy runs 20 times per second: speed fast_speed \
 while |line_position| <= center_band (line position -1000..=1000, 0 = \
-centered), slow_speed while the line is off-center, 0 and then STOP when the \
-line is lost. Speeds are 0..=1000. You receive the telemetry of the last few \
-seconds and the current parameters. Goal: lap fast without losing the line. \
-Losing the line or STOP commands mean too fast; a centered line and no losses \
-allow more speed. Limits (keep in sync with policy::SPEED_LIMIT_MAX): speeds \
-0..=900 with slow_speed <= fast_speed, \
-center_band 50..=600. Answer ONLY with a JSON object \
-{\"fast_speed\":int,\"slow_speed\":int,\"center_band\":int} and nothing else.";
+centered), then falling linearly to slow_speed at |line_position| = 1000, \
+minus derivative_gain per 1000 position units/s of outward line motion \
+(floored at slow_speed), and 0 then STOP when the line is lost. Speeds are \
+0..=1000. You receive the telemetry of the last few seconds and the current \
+parameters. Goal: lap fast without losing the line. Losing the line or STOP \
+commands mean too fast; a centered line and no losses allow more speed. \
+Limits (keep in sync with policy::SPEED_LIMIT_MAX and \
+policy::DERIVATIVE_GAIN_MAX): speeds 0..=900 with slow_speed <= fast_speed, \
+center_band 50..=600, derivative_gain 0..=300. Answer ONLY with a JSON \
+object {\"fast_speed\":int,\"slow_speed\":int,\"center_band\":int,\
+\"derivative_gain\":int} and nothing else.";
 
 /// Strategist settings. `Debug` redacts the API key.
 #[derive(Clone)]
@@ -176,6 +180,10 @@ struct Proposal {
     fast_speed: f64,
     slow_speed: f64,
     center_band: f64,
+    /// Optional for backward compatibility: an answer without it keeps
+    /// the current gain instead of failing the whole update.
+    #[serde(default)]
+    derivative_gain: Option<f64>,
 }
 
 /// Build the HTTP client used by [`run_once`].
@@ -221,6 +229,7 @@ async fn ask(
             "fast_speed": current.fast_speed,
             "slow_speed": current.slow_speed,
             "center_band": current.center_band,
+            "derivative_gain": current.derivative_gain,
         },
     });
     let body = json!({
@@ -274,7 +283,8 @@ async fn read_capped(mut res: reqwest::Response) -> Result<Vec<u8>, StrategistEr
 }
 
 /// Parse the model's answer into clamped parameters, keeping
-/// `lost_line_stop_after` from `current`.
+/// `lost_line_stop_after` from `current`, and `derivative_gain` too when
+/// the answer does not propose one.
 fn proposal_to_params(
     content: &str,
     current: &PolicyParams,
@@ -289,6 +299,9 @@ fn proposal_to_params(
         slow_speed: p.slow_speed.round().max(0.0) as u16,
         center_band: p.center_band.round() as i16,
         lost_line_stop_after: current.lost_line_stop_after,
+        derivative_gain: p
+            .derivative_gain
+            .map_or(current.derivative_gain, |g| g.round().max(0.0) as u16),
     }
     .clamped())
 }
@@ -372,7 +385,7 @@ mod tests {
             ..PolicyParams::default()
         };
         let p = proposal_to_params(
-            r#"{"fast_speed": 5000, "slow_speed": -20, "center_band": 900.6}"#,
+            r#"{"fast_speed": 5000, "slow_speed": -20, "center_band": 900.6, "derivative_gain": 9999}"#,
             &current,
         )
         .unwrap();
@@ -383,8 +396,16 @@ mod tests {
                 slow_speed: 0,
                 center_band: 600,
                 lost_line_stop_after: 4,
+                derivative_gain: crate::policy::DERIVATIVE_GAIN_MAX,
             }
         );
+        // An answer without derivative_gain keeps the current gain.
+        let p = proposal_to_params(
+            r#"{"fast_speed": 700, "slow_speed": 350, "center_band": 200}"#,
+            &current,
+        )
+        .unwrap();
+        assert_eq!(p.derivative_gain, current.derivative_gain);
     }
 
     #[test]

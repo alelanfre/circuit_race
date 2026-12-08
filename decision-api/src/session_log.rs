@@ -30,7 +30,7 @@ use circuit_race_core::protocol::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::policy::PolicyParams;
+use crate::policy::{PolicyParams, DERIVATIVE_GAIN};
 
 /// Environment variable naming the session log path. Unset or blank disables
 /// the log (the default): no file is created and behaviour is unchanged.
@@ -61,14 +61,24 @@ pub struct CommandRecord {
 /// The policy parameters in force for one decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParamsRecord {
-    /// Speed while the line is inside the center band.
+    /// Speed at the center and throughout the center band.
     pub fast_speed: u16,
-    /// Speed while the line is seen but off-center.
+    /// Speed at the edge of the position scale; derivative floor.
     pub slow_speed: u16,
     /// Half-width of the centered band, line-position units.
     pub center_band: i16,
     /// Consecutive RUNNING snapshots without the line before STOP.
     pub lost_line_stop_after: u16,
+    /// Derivative penalty gain in force. Defaulted when reading logs
+    /// written before the continuous policy, so old session logs still
+    /// replay.
+    #[serde(default = "default_derivative_gain")]
+    pub derivative_gain: u16,
+}
+
+/// Gain assumed for session logs written before `derivative_gain` existed.
+fn default_derivative_gain() -> u16 {
+    DERIVATIVE_GAIN
 }
 
 impl From<&PolicyParams> for ParamsRecord {
@@ -78,6 +88,7 @@ impl From<&PolicyParams> for ParamsRecord {
             slow_speed: params.slow_speed,
             center_band: params.center_band,
             lost_line_stop_after: params.lost_line_stop_after,
+            derivative_gain: params.derivative_gain,
         }
     }
 }

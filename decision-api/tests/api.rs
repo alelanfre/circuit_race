@@ -278,11 +278,53 @@ async fn out_of_range_fields_are_422() {
 }
 
 #[tokio::test]
-async fn decide_off_center_is_slow() {
+async fn decide_off_center_interpolates_toward_slow() {
+    // Continuous policy: at 900 (650/750 of the way from the band edge to
+    // the scale edge) the speed is 453, between fast and slow; exactly at
+    // the edge it is slow_speed, as before.
     let (status, body) = post_json(state_json(|s| s.line_position = Some(900))).await;
     assert_eq!(status, StatusCode::OK);
     let cmd: Command = serde_json::from_slice(&body).unwrap();
+    assert_eq!(cmd.speed, 453);
+    let (status, body) = post_json(state_json(|s| s.line_position = Some(1000))).await;
+    assert_eq!(status, StatusCode::OK);
+    let cmd: Command = serde_json::from_slice(&body).unwrap();
     assert_eq!(cmd.speed, SLOW_SPEED);
+}
+
+#[tokio::test]
+async fn decide_penalizes_fast_outward_motion_not_return() {
+    let app = decision_api::app();
+    let post_at = |seq: u32, position: i16| {
+        let app = app.clone();
+        async move {
+            let json = state_json(|s| {
+                s.seq = seq;
+                s.uptime_ms = seq * 50;
+                s.state = RunState::Running;
+                s.line_position = Some(position);
+            });
+            let (status, body) = post_json_to(app, json).await;
+            assert_eq!(status, StatusCode::OK);
+            serde_json::from_slice::<Command>(&body).unwrap()
+        }
+    };
+    // Centered, then 250 -> 500 in one cycle: base 667 minus a derivative
+    // penalty floored at slow_speed. Coming back to 500 from further out
+    // is not penalized and gets the full base speed.
+    assert_eq!(post_at(0, 250).await.speed, FAST_SPEED);
+    assert_eq!(post_at(1, 500).await.speed, SLOW_SPEED);
+    assert_eq!(post_at(2, 900).await.speed, SLOW_SPEED);
+    assert_eq!(post_at(3, 500).await.speed, 667);
+    // Line lost and reappearing far out starts fresh: base speed at 900.
+    let lost = state_json(|s| {
+        s.seq = 4;
+        s.uptime_ms = 200;
+        s.state = RunState::Running;
+        s.line_position = None;
+    });
+    assert_eq!(post_json_to(app.clone(), lost).await.0, StatusCode::OK);
+    assert_eq!(post_at(5, 900).await.speed, 453);
 }
 
 #[tokio::test]

@@ -82,7 +82,7 @@ cargo run -p decision-api
 - `GET /health` returns `ok`.
 - `POST /v1/decide` takes a car state and returns a command.
 
-Policy (`decision-api/src/policy.rs`): `|line_position| <= 250` gives speed 800, off-center gives 400, line lost (`null`) gives 0; after `LOST_LINE_STOP_AFTER` (3) consecutive RUNNING snapshots without the line it adds the STOP flag (the car goes to STOPPED and needs a physical START). The count is kept per `car_id` and only snapshots with a newer `seq` count (retries and late snapshots are ignored); see SOFTWARE.md for the reboot and 64-client rules.
+Policy (`decision-api/src/policy.rs`): continuous in the line position. `|line_position| <= 250` gives speed 800, then the speed falls linearly to 400 at `|line_position| = 1000` (625 gives 600, 900 gives 453), minus a derivative penalty while the line is moving away from the center (`derivative_gain` 100 per 1000 position units/s, floored at 400; returning is never penalized). Line lost (`null`) gives 0; after `LOST_LINE_STOP_AFTER` (3) consecutive RUNNING snapshots without the line it adds the STOP flag (the car goes to STOPPED and needs a physical START). The count and the derivative history are kept per `car_id` and only snapshots with a newer `seq` count (retries and late snapshots are ignored); see SOFTWARE.md, "Driving policy", for the formula, the reboot and 64-client rules.
 
 bash (Linux, macOS, Git Bash):
 

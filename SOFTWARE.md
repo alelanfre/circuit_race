@@ -212,9 +212,65 @@ Token: when the Decision API runs with `DECISION_API_TOKEN` set (not blank), `PO
 
 Failure behaviour: WiFi down, no DHCP lease, API unreachable, timeouts, 401 or bad replies all mean no command for that cycle. The core watchdog then holds the last speed for 300 ms, ramps to zero in 500 ms and stops the car (`AgentTimeout`); a physical START is needed after the link comes back. The control loop never waits on the network. If the radio does not come up at boot (`wifi: radio init failed` or `timeout`), the car boots normally and behaves the same way.
 
+## Driving policy
+
+Rule-based, in `decision-api/src/policy.rs`, evaluated per snapshot at
+20 Hz. Parameters (`PolicyParams`, defaults in parentheses):
+`fast_speed` (800), `slow_speed` (400), `center_band` (250),
+`lost_line_stop_after` (3) and `derivative_gain` (100). The LLM strategist
+may retune all but `lost_line_stop_after`, inside the safety clamps below.
+
+Commanded speed while the line is seen is continuous in the line position
+(no fast/slow jump at the band edge):
+
+```text
+base(position) = fast_speed                                  |position| <= center_band
+               = fast_speed - (fast_speed - slow_speed)
+                   * (|position| - center_band) / (1000 - center_band)
+                                                             otherwise
+penalty        = derivative_gain * outward_rate / 1000
+speed          = max(slow_speed, base(position) - penalty)
+```
+
+`outward_rate` is how fast `|line_position|` grew since the previous
+accepted RUNNING snapshot of the same car, in position units per second,
+over the car-uptime gap between the snapshots (dropped snapshots make a
+longer, averaged gap; gaps are floored at 25 ms and history older than
+250 ms, a line-lost episode, a non-RUNNING snapshot or a reboot resets it).
+Only outward motion is penalized: returning toward the center, or crossing
+it without `|position|` growing, costs nothing. It is a magnitude
+derivative, so `-100 -> +500` counts as moving out by 400 while
+`-500 -> +500` counts as no outward motion. Retries never advance the
+history and are answered with the same command.
+
+Defaults reproduce the old character at the ends (800 centered and
+throughout the band, 400 at `|position| = 1000`) and interpolate between:
+625 commands 600, 900 commands 453, and 1 unit past the band edge costs
+1 speed unit instead of dropping straight to 400. The derivative term
+brakes earlier when the line is leaving fast: 250 -> 500 in one 50 ms
+cycle is 5000 units/s, a 500 penalty floored at `slow_speed`; a gentle
+1000 units/s drift costs exactly the gain, 100. Line lost is unchanged:
+speed 0, plus the STOP flag after `lost_line_stop_after` consecutive
+RUNNING snapshots without the line. The command never exceeds
+`fast_speed`, and while the line is seen it never drops below `slow_speed`.
+
+Safety clamps (`PolicyParams::clamped`, applied to every strategist
+proposal): speeds 0..=900 with `slow_speed <= fast_speed`, `center_band`
+50..=600, `lost_line_stop_after` 1..=10, `derivative_gain` 0..=300
+(0 disables the derivative term).
+
+Tuning from session logs (below): if the car leaves the line in fast
+curves, raise `derivative_gain` or lower `fast_speed`; if commands sag on
+sensor noise while the line is roughly steady, lower the gain; if it
+crawls mid-curve, raise `slow_speed` or widen `center_band`. Known limits:
+single-sample derivative (no smoothing, so noisy position steps show up as
+small penalties), no active line-loss recovery beyond slowing to the STOP
+threshold, and no steering model: this is still a speed-only policy for a
+car that follows the line mechanically.
+
 ## LLM strategist (OpenRouter)
 
-Optional, off by default. The rule-based policy reads its parameters (`PolicyParams`: `fast_speed`, `slow_speed`, `center_band`, `lost_line_stop_after`; defaults 800, 400, 250, 3) from shared state. When `OPENROUTER_API_KEY` is set and not blank, `decision-api` also starts a strategist task (`decision-api/src/strategist.rs`) that every 5 s (`STRATEGY_PERIOD`) takes the telemetry window (decisions, RUNNING snapshots, RUNNING snapshots without the line, STOP commands sent, mean `|line_position|` over RUNNING snapshots with the line, mean speed reported by the car over RUNNING snapshots) and POSTs it, with the current parameters, to `{OPENROUTER_BASE_URL}/chat/completions`. The model must answer only `{"fast_speed":int,"slow_speed":int,"center_band":int}`; the first `{...}` in the answer is parsed, so prose or code fences around it are tolerated.
+Optional, off by default. The rule-based policy reads its parameters (`PolicyParams`: `fast_speed`, `slow_speed`, `center_band`, `lost_line_stop_after`, `derivative_gain`; defaults 800, 400, 250, 3, 100) from shared state. When `OPENROUTER_API_KEY` is set and not blank, `decision-api` also starts a strategist task (`decision-api/src/strategist.rs`) that every 5 s (`STRATEGY_PERIOD`) takes the telemetry window (decisions, RUNNING snapshots, RUNNING snapshots without the line, STOP commands sent, mean `|line_position|` over RUNNING snapshots with the line, mean speed reported by the car over RUNNING snapshots) and POSTs it, with the current parameters, to `{OPENROUTER_BASE_URL}/chat/completions`. The model must answer only `{"fast_speed":int,"slow_speed":int,"center_band":int,"derivative_gain":int}`; the first `{...}` in the answer is parsed, so prose or code fences around it are tolerated, and an answer without `derivative_gain` keeps the current gain.
 
 The LLM is never on the 20 Hz path: each `/v1/decide` request copies the current parameters and answers locally; a slow or failing LLM only delays the next tuning.
 
@@ -226,7 +282,7 @@ The LLM is never on the 20 Hz path: each `/v1/decide` request copies the current
 
 See `decision-api/.env.example`; the real `.env` is untracked.
 
-Safety limits (`PolicyParams::clamped`, applied to every proposal): speeds 0..=900 (`SPEED_LIMIT_MAX` = `FAST_SPEED` + 100, so the model can never drive at full throttle) with `slow_speed <= fast_speed` (a too-high `slow_speed` is lowered, never `fast_speed` raised), `center_band` 50..=600, `lost_line_stop_after` 1..=10. The model cannot change `lost_line_stop_after` nor the calibration and STOP rules; an untracked car (64-client table full) still gets STOP on its first RUNNING snapshot without the line.
+Safety limits (`PolicyParams::clamped`, applied to every proposal): speeds 0..=900 (`SPEED_LIMIT_MAX` = `FAST_SPEED` + 100, so the model can never drive at full throttle) with `slow_speed <= fast_speed` (a too-high `slow_speed` is lowered, never `fast_speed` raised), `center_band` 50..=600, `lost_line_stop_after` 1..=10, `derivative_gain` 0..=300. The model cannot change `lost_line_stop_after` nor the calibration and STOP rules; an untracked car (64-client table full) still gets STOP on its first RUNNING snapshot without the line.
 
 Failure behaviour: an HTTP error, a non-2xx status, a timeout (10 s, `REQUEST_TIMEOUT`), a body that is not JSON, an answer without a JSON object or with missing fields logs one warning and keeps the previous parameters. A window without RUNNING snapshots makes no request (debug log). Each update logs one info line with the old and new parameters.
 
@@ -242,7 +298,9 @@ changes nothing. Each record (`log_version: 1`) carries the arrival time
 for tuning (`car_id`, `seq`, `uptime_ms`, `state`, `stop_reason`,
 `watchdog`, `calibrated`, `line_position`, `sensors`, `sensor_count`,
 reported `speed`, `last_cmd_seq`, `battery_mv`, `lost_streak`), the command
-answered and the policy parameters in force. The car token and the
+answered and the policy parameters in force (including `derivative_gain`;
+logs written before that field existed still replay, with the default gain
+assumed). The car token and the
 `Authorization` header are never recorded. Treat the file as bench data:
 it contains raw sensor readings and timings, so do not commit it (the
 repository security rules ban raw sensor dumps in git) and delete or
@@ -268,8 +326,8 @@ Per car it prints duration, running and line-lost snapshots and episodes,
 the commanded-speed distribution and mean, STOP commands and stop reasons,
 and snapshot-gap statistics (min/mean/max, gaps over 100 ms = two control
 cycles). Malformed lines are counted and reported by line number, never
-fatal. Use it to tune the policy band and speeds, the lost-line STOP
-threshold and the watchdog timing on recorded runs instead of feel.
+fatal. Use it to tune the policy band, speeds and derivative gain, the lost-line
+STOP threshold and the watchdog timing on recorded runs instead of feel.
 
 
 ## Hardware self-tests
