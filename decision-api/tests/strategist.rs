@@ -362,7 +362,7 @@ async fn updated_params_drive_the_router() {
         fast_speed: 850,
         ..PolicyParams::default()
     };
-    let state = r#"{"version":2,"car_id":7,"seq":1,"uptime_ms":1,"state":"running","stop_reason":null,"watchdog":"fresh","calibrated":true,"line_position":0,"sensors":[0,0,900,0,0],"sensor_count":5,"speed":600,"last_cmd_seq":null,"battery_mv":null}"#;
+    let state = r#"{"version":3,"car_id":7,"seq":1,"uptime_ms":1,"state":"running","stop_reason":null,"watchdog":"fresh","calibrated":true,"line_position":0,"sensors":[0,0,900,0,0],"sensor_count":5,"speed":600,"last_cmd_seq":null,"battery_mv":null}"#;
     let req = Request::post("/v1/decide")
         .header("content-type", "application/json")
         .body(Body::from(state))
