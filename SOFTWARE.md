@@ -15,7 +15,7 @@ crates/core/src/          (circuit-race-core, no_std, zero heap)
   line.rs         Calibration + weighted-average line position (None when lost)
   motor.rs        Speed 0..=1000 -> PWM duty, clamped, forward-only (plain and with minimum duty)
   throttle.rs     Throttle shaping: acceleration limit, minimum effective duty
-  protocol.rs     CarState / Command JSON types (serde, PROTOCOL_VERSION 2)
+  protocol.rs     CarState / Command JSON types (serde, PROTOCOL_VERSION 3)
   http.rs         HTTP/1.1 framing of POST /v1/decide for the WiFi agent (no heap)
   control.rs      Controller::step: the main loop body minus hardware
   battery.rs      Battery mV from the calibrated sense-pin mV (x2 divider, plausibility bounds)
@@ -44,7 +44,7 @@ tools/serial-bridge/  USB serial <-> Decision API relay for bench runs
 
 Runs at 20 Hz (`CONTROL_PERIOD_MS = 50`):
 
-1. Read button, IR sensors and battery (battery is not fitted yet, reads as unknown; see "Battery sense").
+1. Read button, IR sensors, battery (not fitted yet, reads as unknown; see "Battery sense") and the ultrasonic distance (see "Ultrasonic").
 2. `Controller::step(inputs)`, where inputs include the command received since the last cycle.
 3. `motor.set_duty(out.duty)`. `out.duty` comes from the shaped speed (see "Throttle shaping"), not straight from the agent command.
 4. `agent.send(&out.car_state)` queues the snapshot; the next cycle starts with `agent.poll()`, which returns the newest reply received (non-blocking).
@@ -58,10 +58,11 @@ The firmware boots in IDLE with motor duty 0.
 Highest first:
 
 1. Brownout: only while RUNNING, battery below `BROWNOUT_MV` (3300 mV). Immediate cut, STOPPED.
-2. Physical button: while RUNNING the first LOW sample is a STOP (see "State machine and button") and the motor is cut in that same cycle, with no ramp; START re-arms the watchdog and sets the sequence session floor. A START is refused while a measured battery is below `BROWNOUT_MV`, and while the IR calibration is not valid yet (sweep the sensors over line and background first). The reason is reported in `ControlOutput::refused` and logged on the serial port as `START refused: <reason>` once per debounced press.
-3. Agent STOP flag: STOPPED (reason `AgentStop`).
-4. Watchdog expiry: STOPPED (reason `AgentTimeout`); needs a physical START.
-5. Agent speed.
+2. Obstacle: only while RUNNING, ultrasonic distance below `OBSTACLE_STOP_MM` (250 mm). Immediate cut, STOPPED with reason `obstacle`; a missing reading never cuts.
+3. Physical button: while RUNNING the first LOW sample is a STOP (see "State machine and button") and the motor is cut in that same cycle, with no ramp; START re-arms the watchdog and sets the sequence session floor. A START is refused while a measured battery is below `BROWNOUT_MV`, while an obstacle is closer than `OBSTACLE_STOP_MM`, and while the IR calibration is not valid yet (sweep the sensors over line and background first). The reason is reported in `ControlOutput::refused` and logged on the serial port as `START refused: <reason>` once per debounced press.
+4. Agent STOP flag: STOPPED (reason `AgentStop`).
+5. Watchdog expiry: STOPPED (reason `AgentTimeout`); needs a physical START.
+6. Agent speed.
 
 After these steps the watchdog's speed goes through throttle shaping (see "Throttle shaping"). Shaping never overrides the precedence above: any cut (states other than RUNNING after the steps) resets the shaper to 0 in the same cycle.
 
@@ -80,6 +81,18 @@ The 1S LiPo logic battery goes to GPIO7 (ADC1_CH6) through a 2:1 divider (two eq
 Status today: not fitted (`pins::BATTERY_SENSE_FITTED = false`). `main.rs` then passes `None` to `AnalogInputs::new`, GPIO7 is never configured, `read_mv()` returns `None`, and the brownout path cannot trigger. The fitted branch is still type-checked in every build (a plain `if` on the constant). To enable it after soldering the divider: set the constant to `true`, rebuild, and compare the `battery_mv` the car reports with a multimeter.
 
 ADC note: esp-hal writes the calibration init code before each conversion when it changes between pins. With the battery fitted, the IR reads (init code 0) and the battery read (eFuse code) alternate, costing two short regi2c writes per cycle; `AnalogInputs::new` does one warm-up read so every cycle, the first included, sees the same sequence.
+
+## Ultrasonic
+
+HC-SR04 front sensor for wall detection (the Christmas-crash problem). Trigger on GPIO14, echo on GPIO15 through a 1k/2k divider. Wiring and mounting: HARDWARE.md, Layer 5.
+
+- Core (`crates/core/src/ultrasonic.rs`, host-tested): `distance_mm_from_echo_us` turns the echo high time into millimetres with integer math (343 m/s, round trip, so 0.1715 mm/us). Readings outside `MIN_RANGE_MM..=MAX_RANGE_MM` (20..=2000 mm) are `None`.
+- Firmware (`hal_adapters::Ultrasonic`, implements `traits::DistanceSensor`): one blocking reading per cycle. 10 us trigger, then the echo must rise within 1 ms and fall within `ECHO_TIMEOUT_US` (12 ms). Worst case about 13 ms, inside the 50 ms cycle. The range is capped at 2 m on purpose: a 4 m echo waits up to 23 ms per cycle, which would eat the cycle budget.
+- Controller: `ControlInputs::distance_mm` goes into `CarState::distance_mm` (protocol v3). While RUNNING a reading below `OBSTACLE_STOP_MM` (250 mm) cuts the motor in the same cycle, with no ramp. START is refused (`ObstacleAhead`) while the reading is that close, so a press cannot drive the car into the wall. There is no filter: a single false close echo stops the car. That is deliberate (fail-safe, same trade-off as the STOP fast path).
+- Agent: the snapshot carries the distance. The rule-based policy does not use it yet.
+- Not fitted: `pins::ULTRASONIC_FITTED = false` by default. Then GPIO14/15 are never configured, every reading is `None` and the obstacle path cannot trigger, so a floating echo pin cannot stop the car. Set it to `true` after the wiring check.
+- Trigger level: the module is specified for 5 V logic, the ESP32-S3 drives 3.3 V. Many modules still trigger; if the bench shows no echo at all, check this first (level shifter, see issues.md).
+- Bench: `hw_ultrasonic` checks the timing of a blocking reading and prints the distances for 10 s. It passes only with at least one reading in range, otherwise SKIP.
 
 ## Status display
 
@@ -145,12 +158,12 @@ Both resets were verified on the bench with the self-tests below (`hw_watchdog`:
 
 ## Protocol
 
-JSON, integers only, `PROTOCOL_VERSION = 2` (the API rejects any other version with `400`). Encoded with `serde-json-core` on the device and `serde_json` on the host. Line lost is `line_position: null`. Command flags: bit `STOP = 1`. The v0 policy answers speed 0 while the line is lost and adds the STOP flag only after `LOST_LINE_STOP_AFTER` (3) consecutive RUNNING snapshots without it, so a gap or one noisy read does not end the run. The API keeps one count per `car_id` (without `DECISION_API_TOKEN` any device on the LAN can send snapshots with another car's id; the optional token is one shared secret, not a per-car identity): only snapshots with a newer `seq` count, so retries and late snapshots are ignored, and a non-RUNNING snapshot resets the count. An older non-RUNNING snapshot is taken as a reboot (count and `seq` baseline reset) if its `uptime_ms` is at least 1 s behind the last accepted one, if it arrives at least 1 s after the last accepted one, or if its `seq` is below 100 while the last one was at least 100 higher and at least 200 ms have passed since the last accepted snapshot. Up to 64 cars are tracked; a new one evicts an entry with no count in progress or not updated for 1 s, and if none can be evicted (all cars racing) it is served fail-safe: STOP on its first RUNNING snapshot without the line. Fields out of range (`sensor_count` > 5, `line_position` outside -1000..=1000, `speed` > 1000) get `422`.
+JSON, integers only, `PROTOCOL_VERSION = 3` (the API rejects any other version with `400`). Encoded with `serde-json-core` on the device and `serde_json` on the host. Line lost is `line_position: null`. Command flags: bit `STOP = 1`. The v0 policy answers speed 0 while the line is lost and adds the STOP flag only after `LOST_LINE_STOP_AFTER` (3) consecutive RUNNING snapshots without it, so a gap or one noisy read does not end the run. The API keeps one count per `car_id` (without `DECISION_API_TOKEN` any device on the LAN can send snapshots with another car's id; the optional token is one shared secret, not a per-car identity): only snapshots with a newer `seq` count, so retries and late snapshots are ignored, and a non-RUNNING snapshot resets the count. An older non-RUNNING snapshot is taken as a reboot (count and `seq` baseline reset) if its `uptime_ms` is at least 1 s behind the last accepted one, if it arrives at least 1 s after the last accepted one, or if its `seq` is below 100 while the last one was at least 100 higher and at least 200 ms have passed since the last accepted snapshot. Up to 64 cars are tracked; a new one evicts an entry with no count in progress or not updated for 1 s, and if none can be evicted (all cars racing) it is served fail-safe: STOP on its first RUNNING snapshot without the line. Fields out of range (`sensor_count` > 5, `line_position` outside -1000..=1000, `speed` > 1000) get `422`.
 
 CarState (device to agent):
 
 ```json
-{"version":2,"car_id":7,"seq":42,"uptime_ms":12345,"state":"running","stop_reason":null,"watchdog":"fresh","calibrated":true,"line_position":-250,"sensors":[0,120,900,40,0],"sensor_count":5,"speed":600,"last_cmd_seq":41,"battery_mv":3900}
+{"version":3,"car_id":7,"seq":42,"uptime_ms":12345,"state":"running","stop_reason":null,"watchdog":"fresh","calibrated":true,"line_position":-250,"sensors":[0,120,900,40,0],"sensor_count":5,"speed":600,"last_cmd_seq":41,"battery_mv":3900,"distance_mm":1250}
 ```
 
 Command (agent to device):
@@ -159,16 +172,16 @@ Command (agent to device):
 {"seq":42,"speed":700,"flags":0}
 ```
 
-CarState fields (v2):
+CarState fields (v3):
 
 | Field | Meaning |
 |---|---|
-| `version` | `PROTOCOL_VERSION` (2) |
+| `version` | `PROTOCOL_VERSION` (3) |
 | `car_id` | last 4 bytes of the chip MAC (printed at boot as `car_id xxxxxxxx`) |
 | `seq` | snapshot number, wraps at `u32::MAX`; every command echoes it |
 | `uptime_ms` | milliseconds since boot, wraps after ~49 days |
 | `state` | `idle`, `running` or `stopped` |
-| `stop_reason` | `button`, `agent_stop`, `agent_timeout`, `brownout`, or `null` when not stopped |
+| `stop_reason` | `button`, `agent_stop`, `agent_timeout`, `brownout`, `obstacle`, or `null` when not stopped |
 | `watchdog` | `fresh`, `holding`, `ramping` or `expired` |
 | `calibrated` | every IR sensor calibrated; while `false`, START is refused, `sensors` are 0 and `line_position` is `null`, and the policy answers 0 without STOP |
 | `line_position` | -1000..=1000, `null` when the line is lost or not calibrated |
@@ -176,6 +189,7 @@ CarState fields (v2):
 | `speed` | speed actually applied (after the watchdog and throttle shaping; lags the command while accelerating), 0..=1000 |
 | `last_cmd_seq` | `seq` of the last speed command accepted since START, `null` before the first one |
 | `battery_mv` | logic battery in mV, `null` when not measured |
+| `distance_mm` | ultrasonic distance to the obstacle ahead in mm (20..=2000), `null` when there is no echo or the sensor is not fitted |
 
 The firmware link to the agent is non-blocking (`AgentClient::poll` at the start of a cycle, `AgentClient::send` at the end): a slow agent shows up as missed cycles for the watchdog, never as a stalled loop.
 
@@ -369,6 +383,7 @@ STOP threshold and the watchdog timing on recorded runs instead of feel.
 | `hw_pwm` | LEDC PWM through `LedcMotor` read back on the GPIO11 pad at 0/25/50/75/99.9 % (+/- 5 pp), GPIO12 low, watchdog armed | none; wheels off the ground if a motor is wired |
 | `hw_inputs` | GPIO13 pull-up level; 10 s window recording debounced presses (PASS only if pressed and released, otherwise SKIP) | button on GPIO13, a person pressing it |
 | `hw_adc_timing` | ADC1 range on GPIO4/5/6, read time, 100 cycles of the real loop work (status line included) without overruns, duty 0 | none |
+| `hw_ultrasonic` | HC-SR04 blocking reading within 14 ms (50 readings); 10 s window printing distances, PASS only with an in-range echo, otherwise SKIP | HC-SR04 on GPIO14/15 with the divider, an obstacle 10-150 cm in front |
 
 ## Open questions
 

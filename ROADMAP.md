@@ -44,6 +44,7 @@ Status notes: "code done" means the software is written and its logic is covered
 
 - [ ] 3D printed adapter plate + bumper (PETG).
 - [ ] Dual-battery architecture wired (alkalines motor, LiPo logic).
+- [ ] HC-SR04 front sensor wired and mounted (driver, obstacle stop and protocol v3 done, host-tested; bench test `hw_ultrasonic` and `ULTRASONIC_FITTED = true` pending).
 - [ ] Vertical stack inside stock Mini 4WD dimensions.
 - [ ] Weight check under 150g.
 - [ ] Logic battery sense: firmware done (GPIO7, calibrated ADC, plausibility bounds, host-tested; `BATTERY_SENSE_FITTED = false`). Open: solder the 2:1 divider, enable the flag, check against a multimeter.
@@ -52,7 +53,7 @@ Status notes: "code done" means the software is written and its logic is covered
 ## Milestone 6 - Race ready
 
 - [ ] 5-sensor array if space allows.
-- [ ] ToF wall sensor (Christmas-crash prevention).
+- [ ] Tune the wall-crash stop (`OBSTACLE_STOP_MM`, 250 mm guess) on the track; ToF stays an option if the HC-SR04 cone proves too wide.
 - [ ] Public demo video and community build guide.
 - [ ] First mini race event.
 
