@@ -52,7 +52,8 @@ Evolve a standard Tamiya Mini 4WD chassis into a platform that hosts the full in
 
 - Front-facing infrared line sensor array: start with 3 TCRT5000-class sensors on the printed bumper (5 if space allows; each is ~6x6mm, five fit in under 4cm).
 - Sensor pins: GPIO4 (left), GPIO5 (center), GPIO6 (right), all on ADC1. GPIO1 and GPIO2 are reserved for the 5-sensor bumper. See [pins.md](pins.md).
-- Optional: front ToF or ultrasonic for wall detection (the Christmas-crash problem).
+- Front HC-SR04 ultrasonic for wall detection (the Christmas-crash problem): trigger on GPIO14, echo on GPIO15, both digital pins. 5V module powered from the logic rail; the echo line is divided to 3.3V with a resistive divider (e.g. 1k/2k) before the ESP32-S3 input. Detection range ~2 cm to 4 m, enough to brake before impact at Mini 4WD speeds. Firmware driver TBD (Milestone 5).
+- Optional: ToF sensor (VL53L0X) as alternative to the HC-SR04 if I2C bandwidth allows.
 - Optional: wheel encoders on the rear axle for odometry.
 
 ### Layer 6: Actuation outputs
@@ -75,3 +76,4 @@ Evolve a standard Tamiya Mini 4WD chassis into a platform that hosts the full in
 - [ ] Whether to keep 4WD or drop to 2WD for weight.
 - [x] Radio: ESP32-S3 built-in WiFi - decided for v0.
 - [ ] 3 vs 5 IR sensors on the front bumper.
+- [x] Front obstacle sensor: HC-SR04 ultrasonic chosen over ToF for v1 - decided.

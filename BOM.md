@@ -25,10 +25,12 @@ Estimated costs for the v0 breadboard prototype and the v1 chassis build. Prices
 | TCRT5000 x3 (or x5) | 3-5 | 1-2 EUR | |
 | 1S LiPo 300-500mAh | 1 | 8-12 EUR | Logic rail |
 | Buck-boost regulator 3.3V | 1 | 3 EUR | |
+| HC-SR04 ultrasonic module | 1 | 2-3 EUR | Front obstacle detection, trigger GPIO14 / echo GPIO15 |
+| Resistive divider 1k/2k | 1 | 0.1 EUR | 5V echo to 3.3V for ESP32-S3 input |
 | 3D printed plate + bumper | 1 | 2-5 EUR | PETG filament |
-| ToF sensor (VL53L0X) | 1 | 6 EUR | Optional, wall detection |
+| ToF sensor (VL53L0X) | 1 | 6 EUR | Optional alternative to HC-SR04 |
 | Wiring, heat shrink, standoffs | 1 | 3 EUR | |
-| **Total v1** | | **~55-70 EUR** | |
+| **Total v1** | | **~57-75 EUR** | |
 
 ## Not included
 
