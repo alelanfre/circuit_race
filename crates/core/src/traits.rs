@@ -44,3 +44,11 @@ pub trait BatteryMonitor {
     /// Battery voltage in millivolts, or `None` when not measured / not fitted.
     fn read_mv(&mut self) -> Option<u16>;
 }
+
+/// Forward-facing ultrasonic distance sensor (HC-SR04 class).
+pub trait DistanceSensor {
+    /// One ranging: distance to the nearest obstacle ahead in millimetres
+    /// (`crate::ultrasonic::MIN_RANGE_MM`..=`MAX_RANGE_MM`), or `None` when
+    /// there is no echo in range or the sensor is not fitted.
+    fn read_mm(&mut self) -> Option<u16>;
+}

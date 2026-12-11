@@ -6,7 +6,7 @@
 //! with the same types.
 //!
 //! Example `CarState`:
-//! `{"version":2,"car_id":7,"seq":42,"uptime_ms":12345,"state":"running","stop_reason":null,"watchdog":"fresh","calibrated":true,"line_position":-250,"sensors":[0,120,900,40,0],"sensor_count":5,"speed":600,"last_cmd_seq":41,"battery_mv":3900}`
+//! `{"version":3,"car_id":7,"seq":42,"uptime_ms":12345,"state":"running","stop_reason":null,"watchdog":"fresh","calibrated":true,"line_position":-250,"sensors":[0,120,900,40,0],"sensor_count":5,"speed":600,"last_cmd_seq":41,"battery_mv":3900,"distance_mm":1250}`
 //!
 //! Example `Command`: `{"seq":42,"speed":700,"flags":0}`
 
@@ -18,10 +18,11 @@ use crate::watchdog::WatchdogStatus;
 
 /// Protocol version carried in every [`CarState`]. Bump on breaking changes.
 /// v2 added `car_id`, `uptime_ms`, `stop_reason`, `watchdog`, `calibrated`,
-/// `last_cmd_seq` and made `battery_mv` nullable.
-pub const PROTOCOL_VERSION: u16 = 2;
+/// `last_cmd_seq` and made `battery_mv` nullable. v3 added the nullable
+/// `distance_mm` and the `obstacle` stop reason.
+pub const PROTOCOL_VERSION: u16 = 3;
 
-/// Upper bound of an encoded [`CarState`] in bytes (worst case is 308 bytes:
+/// Upper bound of an encoded [`CarState`] in bytes (worst case is 328 bytes:
 /// all numeric fields at their maximum width, longest enum names). Size
 /// device buffers with this.
 pub const MAX_STATE_JSON_LEN: usize = 384;
@@ -100,6 +101,9 @@ pub struct CarState {
     pub last_cmd_seq: Option<u32>,
     /// Logic battery voltage in millivolts, `None` if not measured.
     pub battery_mv: Option<u16>,
+    /// Distance to the nearest obstacle ahead in millimetres, `None` when
+    /// there is no echo in range or the ultrasonic sensor is not fitted.
+    pub distance_mm: Option<u16>,
 }
 
 impl Default for CarState {
@@ -119,6 +123,7 @@ impl Default for CarState {
             speed: 0,
             last_cmd_seq: None,
             battery_mv: None,
+            distance_mm: None,
         }
     }
 }
@@ -197,6 +202,7 @@ mod tests {
             speed: 600,
             last_cmd_seq: Some(41),
             battery_mv: Some(3900),
+            distance_mm: Some(1250),
         }
     }
 
@@ -262,7 +268,7 @@ mod tests {
     }
 
     /// Canonical CarState JSON from the protocol documentation (byte-for-byte).
-    const CANONICAL_STATE: &str = r#"{"version":2,"car_id":7,"seq":42,"uptime_ms":12345,"state":"running","stop_reason":null,"watchdog":"fresh","calibrated":true,"line_position":-250,"sensors":[0,120,900,40,0],"sensor_count":5,"speed":600,"last_cmd_seq":41,"battery_mv":3900}"#;
+    const CANONICAL_STATE: &str = r#"{"version":3,"car_id":7,"seq":42,"uptime_ms":12345,"state":"running","stop_reason":null,"watchdog":"fresh","calibrated":true,"line_position":-250,"sensors":[0,120,900,40,0],"sensor_count":5,"speed":600,"last_cmd_seq":41,"battery_mv":3900,"distance_mm":1250}"#;
     /// Canonical Command JSON from the protocol documentation (byte-for-byte).
     const CANONICAL_COMMAND: &str = r#"{"seq":42,"speed":700,"flags":0}"#;
 
@@ -307,8 +313,8 @@ mod tests {
     }
 
     // (2) Worst-case sizes. Measured with serde-json-core 0.6:
-    //   worst-case CarState  (Some(i16::MIN)) = 308 bytes
-    //   worst-case CarState  (Some(-1000))    = 307 bytes
+    //   worst-case CarState  (Some(i16::MIN)) = 328 bytes
+    //   worst-case CarState  (Some(-1000))    = 327 bytes
     //   worst-case Command   (u32::MAX, u16::MAX, u8::MAX) = 44 bytes
     // All fit inside MAX_STATE_JSON_LEN (384) and MAX_COMMAND_JSON_LEN (64).
 
@@ -328,17 +334,18 @@ mod tests {
             speed: u16::MAX,
             last_cmd_seq: Some(u32::MAX),
             battery_mv: Some(u16::MAX),
+            distance_mm: Some(u16::MAX),
         }
     }
 
     #[test]
     fn worst_case_state_length_is_measured_and_fits() {
         let min_line = encode_state_to_string(&worst_state(i16::MIN));
-        assert_eq!(min_line.len(), 308, "{min_line}");
+        assert_eq!(min_line.len(), 328, "{min_line}");
         assert!(min_line.len() <= MAX_STATE_JSON_LEN);
 
         let neg_1000 = encode_state_to_string(&worst_state(-1000));
-        assert_eq!(neg_1000.len(), 307, "{neg_1000}");
+        assert_eq!(neg_1000.len(), 327, "{neg_1000}");
         assert!(neg_1000.len() <= MAX_STATE_JSON_LEN);
     }
 
