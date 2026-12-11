@@ -36,6 +36,7 @@ $Capture = [ordered]@{
     hw_pwm        = 6
     hw_inputs     = 14
     hw_adc_timing = 10
+    hw_ultrasonic = 16
 }
 
 function Invoke-FlashAndCapture([string]$elf, [int]$secs) {

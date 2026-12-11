@@ -184,6 +184,7 @@ fn main() -> ! {
             button_low: false,
             raw_sensors: &raw,
             battery_mv: None,
+            distance_mm: None,
             command: agent.poll(),
         });
         agent.send(&out.car_state);

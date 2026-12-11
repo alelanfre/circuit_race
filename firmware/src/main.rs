@@ -24,14 +24,16 @@ use agent_client::AgentClient;
 use agent_client::LocalStubAgent;
 use circuit_race_core::control::{ControlInputs, Controller, ControllerConfig, CONTROL_PERIOD_MS};
 use circuit_race_core::line::MAX_SENSORS;
-use circuit_race_core::traits::{BatteryMonitor, Clock, InputPin, LineSensor, MotorOutput};
+use circuit_race_core::traits::{
+    BatteryMonitor, Clock, DistanceSensor, InputPin, LineSensor, MotorOutput,
+};
 use esp_backtrace as _;
 use esp_hal::ledc::Ledc;
 use esp_hal::peripherals::TIMG0;
 use esp_hal::time::Duration;
 use esp_hal::timer::timg::{MwdtStage, TimerGroup, Wdt};
 use esp_println::println;
-use hal_adapters::{AnalogInputs, Button, LedcMotor, SystemClock};
+use hal_adapters::{AnalogInputs, Button, LedcMotor, SystemClock, Ultrasonic};
 
 // App descriptor required by the ESP-IDF 2nd-stage bootloader / espflash.
 esp_bootloader_esp_idf::esp_app_desc!();
@@ -111,6 +113,16 @@ fn main() -> ! {
         board.ir_right,
         battery_pin,
     );
+    // HC-SR04 front sensor: configured only once wired (`pins::ULTRASONIC_FITTED`).
+    // Unfitted, GPIO14/15 are never configured and every reading is `None`.
+    let mut ultrasonic = if pins::ULTRASONIC_FITTED {
+        Some(Ultrasonic::new(
+            board.ultrasonic_trig,
+            board.ultrasonic_echo,
+        ))
+    } else {
+        None
+    };
     let clock = SystemClock;
     #[cfg(not(any(feature = "serial-agent", feature = "wifi-agent")))]
     let mut agent = LocalStubAgent::default();
@@ -161,11 +173,14 @@ fn main() -> ! {
         let n = analog.read_raw(&mut raw);
         let button_low = button.is_low();
         let battery_mv = analog.read_mv();
+        // Blocking echo measurement, at most ~13 ms (hal_adapters::Ultrasonic).
+        let distance_mm = ultrasonic.as_mut().and_then(|u| u.read_mm());
         let out = controller.step(&ControlInputs {
             now_ms,
             button_low,
             raw_sensors: &raw[..n],
             battery_mv,
+            distance_mm,
             command: agent.poll(),
         });
         motor.set_duty(out.duty);
@@ -190,13 +205,14 @@ fn main() -> ! {
             // black line. `cal` tells whether every sensor has seen a span of
             // at least MIN_CALIBRATION_SPAN; until then `line` stays None.
             println!(
-                "t={}ms state={:?} speed={} duty={} line={:?} raw={:?} cal={} wd={:?} stop={:?} overruns={} agent_rx={}/{}",
+                "t={}ms state={:?} speed={} duty={} line={:?} raw={:?} dist={:?} cal={} wd={:?} stop={:?} overruns={} agent_rx={}/{}",
                 now_ms,
                 out.state,
                 out.speed,
                 out.duty,
                 out.car_state.line_position,
                 &raw[..n],
+                distance_mm,
                 controller.calibration().is_valid(),
                 out.watchdog,
                 out.stop_reason,
@@ -284,13 +300,16 @@ fn custom_halt() -> ! {
 /// Print the pin assignment once at boot (helps when wiring the car).
 fn log_pin_map() {
     println!(
-        "pins: motor pwm=GPIO{} dir=GPIO{} button=GPIO{} ir={:?} battery=GPIO{} (fitted={}) oled sda=GPIO{} scl=GPIO{} ({}) rgb=GPIO{} agent={}",
+        "pins: motor pwm=GPIO{} dir=GPIO{} button=GPIO{} ir={:?} battery=GPIO{} (fitted={}) ultrasonic trig=GPIO{} echo=GPIO{} (fitted={}) oled sda=GPIO{} scl=GPIO{} ({}) rgb=GPIO{} agent={}",
         pins::MOTOR_PWM_GPIO,
         pins::MOTOR_DIR_GPIO,
         pins::BUTTON_GPIO,
         pins::IR_GPIOS,
         pins::BATTERY_SENSE_GPIO,
         pins::BATTERY_SENSE_FITTED,
+        pins::ULTRASONIC_TRIG_GPIO,
+        pins::ULTRASONIC_ECHO_GPIO,
+        pins::ULTRASONIC_FITTED,
         pins::OLED_SDA_GPIO,
         pins::OLED_SCL_GPIO,
         if cfg!(feature = "oled") {

@@ -17,7 +17,8 @@
 //! - GPIO48: onboard WS2812 RGB LED (reserved, not driven in v0).
 
 use esp_hal::peripherals::{
-    Peripherals, ADC1, GPIO11, GPIO12, GPIO13, GPIO4, GPIO5, GPIO6, GPIO7, LEDC, TIMG0,
+    Peripherals, ADC1, GPIO11, GPIO12, GPIO13, GPIO14, GPIO15, GPIO4, GPIO5, GPIO6, GPIO7, LEDC,
+    TIMG0,
 };
 #[cfg(feature = "wifi-agent")]
 use esp_hal::peripherals::{CPU_CTRL, FROM_CPU_INTR0, FROM_CPU_INTR1, TIMG1, WIFI};
@@ -58,6 +59,20 @@ pub const BATTERY_SENSE_GPIO: u8 = 7;
 /// to `true` (one line) once the divider is soldered, see SOFTWARE.md
 /// "Battery sense".
 pub const BATTERY_SENSE_FITTED: bool = false;
+
+/// HC-SR04 trigger (output): a 10 us high pulse starts one ranging. Plain
+/// digital pin, no boot function. See `hal_adapters::Ultrasonic`.
+pub const ULTRASONIC_TRIG_GPIO: u8 = 14;
+
+/// HC-SR04 echo (input): high for the sound round trip. Reaches GPIO15 through
+/// a 1k/2k divider from the module's 5 V output (pins.md, HARDWARE.md).
+pub const ULTRASONIC_ECHO_GPIO: u8 = 15;
+
+/// `false` until the HC-SR04 is wired. While `false` GPIO14/GPIO15 are never
+/// configured: the echo pin floats, and a random pulse on it must not read as
+/// an obstacle and stop the car. Set it to `true` (one line) after the bench
+/// wiring check, see SOFTWARE.md "Ultrasonic".
+pub const ULTRASONIC_FITTED: bool = false;
 
 /// I2C0 SDA of the SSD1306 OLED (feature `oled`; reserved otherwise).
 pub const OLED_SDA_GPIO: u8 = 8;
@@ -110,6 +125,12 @@ pub struct BoardPins {
     /// singleton does not touch the pad); configured as an analog input only
     /// when [`BATTERY_SENSE_FITTED`] is `true`.
     pub battery_sense: GPIO7<'static>,
+    /// HC-SR04 trigger, GPIO14. Always taken; configured only when
+    /// [`ULTRASONIC_FITTED`] is `true`.
+    pub ultrasonic_trig: GPIO14<'static>,
+    /// HC-SR04 echo, GPIO15. Always taken; configured only when
+    /// [`ULTRASONIC_FITTED`] is `true`.
+    pub ultrasonic_echo: GPIO15<'static>,
     /// I2C0 controller for the OLED.
     #[cfg(feature = "oled")]
     pub i2c0: I2C0<'static>,
@@ -163,6 +184,8 @@ impl BoardPins {
             ir_center: p.GPIO5,
             ir_right: p.GPIO6,
             battery_sense: p.GPIO7,
+            ultrasonic_trig: p.GPIO14,
+            ultrasonic_echo: p.GPIO15,
             #[cfg(feature = "oled")]
             i2c0: p.I2C0,
             #[cfg(feature = "oled")]
@@ -189,8 +212,8 @@ impl BoardPins {
 // Compile-time pin checks. A bad pin assignment fails the build, not the bench.
 // ---------------------------------------------------------------------------
 
-/// Number of pins the application uses or reserves: 8 fixed pins plus the IR set.
-const USED_PIN_COUNT: usize = 8 + IR_SENSOR_COUNT;
+/// Number of pins the application uses or reserves: 10 fixed pins plus the IR set.
+const USED_PIN_COUNT: usize = 10 + IR_SENSOR_COUNT;
 
 /// Every pin the application uses or reserves, in one flat list.
 /// `UART0_RX_GPIO` is deliberately absent: it is an avoided pin (see
@@ -205,9 +228,11 @@ const USED_PINS: [u8; USED_PIN_COUNT] = {
     out[5] = OLED_SCL_GPIO;
     out[6] = STATUS_LED_GPIO;
     out[7] = SPARE_ADC_GPIO;
+    out[8] = ULTRASONIC_TRIG_GPIO;
+    out[9] = ULTRASONIC_ECHO_GPIO;
     let mut i = 0;
     while i < IR_SENSOR_COUNT {
-        out[8 + i] = IR_GPIOS[i];
+        out[10 + i] = IR_GPIOS[i];
         i += 1;
     }
     out
@@ -306,3 +331,7 @@ const _: () = assert!(
     "IR_GPIOS != GPIO4/GPIO5/GPIO6 types"
 );
 const _: () = assert!(UART0_RX_GPIO == 44, "UART0_RX_GPIO != GPIO44 type");
+const _: () = assert!(
+    ULTRASONIC_TRIG_GPIO == 14 && ULTRASONIC_ECHO_GPIO == 15,
+    "ULTRASONIC pins != GPIO14/GPIO15 types"
+);
