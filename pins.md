@@ -20,8 +20,8 @@ Board: ESP32-S3 (rev v0.2, 8 MB flash, CP210x USB-UART bridge on UART0).
 | 10 | Spare analog input | ADC1_CH9 | spare | Unassigned, but reserved in code so nothing takes it silently. | `SPARE_ADC_GPIO` |
 | 8 | I2C0 SDA, SSD1306 OLED | I2C0, 400 kHz, internal pull-up | feature `oled` | Untouched without the feature. See [DISPLAY.md](DISPLAY.md). | `OLED_SDA_GPIO` |
 | 9 | I2C0 SCL, SSD1306 OLED | I2C0, 400 kHz, internal pull-up | feature `oled` | Same as above. OLED address `OLED_I2C_ADDR = 0x3C`. | `OLED_SCL_GPIO` |
-| 14 | HC-SR04 trigger | Output, digital | used v1 | 10 us pulse starts ranging. Plain digital pin, no boot function. | `ULTRASONIC_TRIG_GPIO` |
-| 15 | HC-SR04 echo | Input, digital | used v1 | Echo pulse width proportional to distance (typ. 58 us/cm). Resistive divider 1k/2k from 5V module to 3.3V. | `ULTRASONIC_ECHO_GPIO` |
+| 14 | HC-SR04 trigger | Output, digital | used v1, off until `ULTRASONIC_FITTED` | 10 us pulse starts ranging. Plain digital pin, no boot function. Not configured while `ULTRASONIC_FITTED = false`. | `ULTRASONIC_TRIG_GPIO` |
+| 15 | HC-SR04 echo | Input, digital, pull-down | used v1, off until `ULTRASONIC_FITTED` | Echo pulse width proportional to distance (typ. 58 us/cm). Resistive divider 1k/2k from 5V module to 3.3V. | `ULTRASONIC_ECHO_GPIO` |
 | 48 | Onboard WS2812 RGB LED | Output | reserved, not driven | Possible status LED later. | `STATUS_LED_GPIO` |
 | 43 | UART0 TX (U0TXD) to CP210x | Output, UART0 | used (logs/flashing) | esp-println log output; never wire anything else to it. | (none) |
 | 44 | UART0 RX (U0RXD) from CP210x | Input, UART0 | used only with `serial-agent` | Receives `C {Command}` lines from the PC serial bridge over the CP210x link; in other builds it is not taken. Never wire anything else to it. | `UART0_RX_GPIO` |
@@ -66,7 +66,7 @@ All analog inputs use ADC1 (GPIO1-10). ADC2 cannot be read while WiFi is active,
 - IR ADC: 12-bit (`ADC_RAW_MAX = 4095`), 11 dB attenuation, the widest input range (roughly 0-3.1 V on the ESP32-S3), to cover the sensor output swing.
 - Battery sense: 11 dB attenuation, esp-hal `AdcCalCurve` (pin mV), x2 for the divider (`DIVIDER_RATIO`), plausible range 2500..=4500 mV for a 1S cell (`crates/core/src/battery.rs`).
 - OLED: I2C 400 kHz (SSD1306 maximum), 5 ms software timeout per write, address 0x3C (0x3D with the module's address jumper moved).
-- HC-SR04: trigger pulse 10 us; echo resolution 58 us/cm (speed of sound ~343 m/s); max range ~4 m (timeout ~23 ms); min range ~2 cm. Echo arrives at 5V from the module: divide with 1k series + 2k to GND before GPIO15.
+- HC-SR04: trigger pulse 10 us; echo 58 us/cm round trip (0.1715 mm/us one way, speed of sound ~343 m/s); firmware range 20..=2000 mm (`ultrasonic::MIN_RANGE_MM` / `MAX_RANGE_MM`), so the echo window is 12 ms (`ECHO_TIMEOUT_US`) and the rise wait 1 ms; module max is 4 m, not used. Echo arrives at 5V from the module: divide with 1k series + 2k to GND before GPIO15 (about 3.3 V at the pin).
 - `IR_INVERT_RAW = false`: the core expects the raw value to rise over the line. Not verified yet; flip it after the bench test if the module reads lower over the black line.
 
 ## Wiring notes

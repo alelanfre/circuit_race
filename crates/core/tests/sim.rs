@@ -70,6 +70,7 @@ impl Sim {
             button_low: self.button_low,
             raw_sensors: &self.raw,
             battery_mv: self.battery,
+            distance_mm: None,
             command,
         });
         self.now_ms += u64::from(CONTROL_PERIOD_MS);

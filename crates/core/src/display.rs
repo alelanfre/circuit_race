@@ -187,6 +187,7 @@ fn stop_name(r: Option<StopReason>) -> &'static str {
         Some(StopReason::AgentStop) => "agent stop",
         Some(StopReason::AgentTimeout) => "agent timeout",
         Some(StopReason::Brownout) => "brownout",
+        Some(StopReason::Obstacle) => "obstacle",
     }
 }
 

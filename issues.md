@@ -59,3 +59,18 @@ Residual: a tap shorter than one control period (50 ms) that falls between two s
 A DC motor does not turn below some duty: with a plain linear mapping, low agent speeds produce a duty that only heats the motor and the car does not move. `ThrottleConfig::min_duty_permille` (`crates/core/src/throttle.rs`, mapping in `motor::speed_to_duty_min`) maps speeds 1..=1000 onto `min_duty..=duty_max`, but its default is `MIN_DUTY_PERMILLE = 0` (no change in behaviour) because the value depends on the motor, the gearing, the battery and the load.
 
 **To do:** with the motor wired and the wheels on the track (loaded, not spinning in the air), raise the duty from 0 until the car starts moving reliably from standstill, repeat a few times, add a small margin, and set `min_duty_permille` to that duty in permille of `duty_max`. Also check that the acceleration limit (`accel_per_cycle = 100`) gives a launch without wheel slip and without a brownout dip.
+
+## Ultrasonic: obstacle threshold, trigger level and mounting untested
+
+**Status:** OPEN (needs the HC-SR04 wired and the car on the track)
+**Priority:** high (safety)
+
+The obstacle guard is code-complete and host-tested, but three values are guesses:
+
+- `OBSTACLE_STOP_MM = 250` (`crates/core/src/control.rs`). It must exceed the distance the car travels after the motor is cut (coast plus any wheel slip) at the top speed the agent uses. Measure the coast distance on the track at a few speeds, then set the threshold with a margin.
+- The trigger is driven at 3.3 V, the module is specified for 5 V logic. If `hw_ultrasonic` shows no echo at all with the module powered and an obstacle in range, add a level shifter (for example an NPN transistor with a pull-up on the trigger line) before debugging anything else.
+- The sensor reads from its face, so a recessed mount adds the recess depth to every real distance. Check the mount against HARDWARE.md, Layer 5.
+
+Also open: the cone is about +/-15 degrees, so a steep side-on approach to a wall may read no obstacle. Decide later whether a second sensor or the agent covers it.
+
+**To do:** wire the module, run `hw_ultrasonic`, set `ULTRASONIC_FITTED = true`, measure the coast distance, tune `OBSTACLE_STOP_MM`.

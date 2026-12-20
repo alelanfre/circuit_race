@@ -1,14 +1,14 @@
 //! The main-loop body minus hardware.
 //!
 //! Firmware loop (20 Hz):
-//! 1. Read button, IR sensors, battery and the agent command received since
-//!    the last cycle (if any) into [`ControlInputs`].
+//! 1. Read button, IR sensors, battery, ultrasonic distance and the agent
+//!    command received since the last cycle (if any) into [`ControlInputs`].
 //! 2. `let out = controller.step(&inputs);`
 //! 3. Apply `out.duty` to the motor (the shaped speed, see below).
 //! 4. Send `out.car_state` to the agent.
 //!
-//! Precedence inside [`Controller::step`], highest first: brownout, physical
-//! button, agent STOP flag, watchdog expiry, agent speed.
+//! Precedence inside [`Controller::step`], highest first: brownout, obstacle
+//! ahead, physical button, agent STOP flag, watchdog expiry, agent speed.
 //!
 //! Throttle shaping ([`crate::throttle`]) runs after all of that, on the
 //! watchdog's speed: the applied speed rises by at most
@@ -40,6 +40,7 @@ use crate::protocol::{CarState, Command, WatchdogState, PROTOCOL_VERSION};
 use crate::start_refusal::RefusalReason;
 use crate::state::{RunState, StateEvent, StateMachine, StopReason};
 use crate::throttle::{Throttle, ThrottleConfig};
+use crate::ultrasonic::MAX_RANGE_MM;
 use crate::watchdog::{SpeedWatchdog, WatchdogStatus, HOLD_CYCLES, RAMP_CYCLES};
 
 /// Control period in milliseconds (20 Hz decision rate, SOFTWARE.md).
@@ -49,6 +50,18 @@ pub const CONTROL_PERIOD_MS: u32 = 50;
 /// to 3.3 V; below 3300 mV the cell is near empty and the regulator margin
 /// is gone, so the car stops.
 pub const BROWNOUT_MV: u16 = 3300;
+
+/// Distance (mm, from the ultrasonic sensor face) below which a running car
+/// is cut at once, and below which START is refused: the wall-crash guard.
+/// 250 mm is a first guess for the coast distance at Mini 4WD speeds; tune it
+/// on the track (issues.md). Must stay inside the sensor range, or every
+/// reading would count as an obstacle (checked at compile time below).
+pub const OBSTACLE_STOP_MM: u16 = 250;
+
+const _: () = assert!(
+    OBSTACLE_STOP_MM <= MAX_RANGE_MM,
+    "OBSTACLE_STOP_MM must be inside the ultrasonic range"
+);
 
 /// Half of the u32 sequence space (2^31 - 1). A command whose forward distance
 /// from the last accepted seq is within this range is "newer"; anything
@@ -79,6 +92,9 @@ pub struct ControllerConfig {
     pub debounce_ms: u64,
     /// Brownout threshold (mV); a measured battery below this stops the car.
     pub brownout_mv: u16,
+    /// Obstacle threshold (mm): a reading below this stops a running car and
+    /// refuses START. See [`OBSTACLE_STOP_MM`].
+    pub obstacle_stop_mm: u16,
     /// Car identifier sent in every [`CarState`] (the firmware derives it
     /// from the chip MAC; 0 when unknown).
     pub car_id: u32,
@@ -96,6 +112,7 @@ impl ControllerConfig {
             ramp_cycles: RAMP_CYCLES,
             debounce_ms: DEBOUNCE_MS,
             brownout_mv: BROWNOUT_MV,
+            obstacle_stop_mm: OBSTACLE_STOP_MM,
             car_id: 0,
             throttle: ThrottleConfig::new(),
         }
@@ -113,6 +130,9 @@ pub struct ControlInputs<'a> {
     pub raw_sensors: &'a [u16],
     /// Logic battery voltage, `None` if not measured.
     pub battery_mv: Option<u16>,
+    /// Ultrasonic distance to the nearest obstacle ahead (mm), `None` when
+    /// there is no echo in range or the sensor is not fitted.
+    pub distance_mm: Option<u16>,
     /// Agent command received since the previous cycle, `None` if missed.
     pub command: Option<Command>,
 }
@@ -194,6 +214,14 @@ impl Controller {
         &mut self.calibration
     }
 
+    /// `true` when the ultrasonic reading is closer than the obstacle
+    /// threshold. `None` (no echo in range) is never an obstacle.
+    fn obstacle_ahead(&self, inputs: &ControlInputs<'_>) -> bool {
+        inputs
+            .distance_mm
+            .is_some_and(|mm| mm < self.cfg.obstacle_stop_mm)
+    }
+
     /// Run one control cycle.
     pub fn step(&mut self, inputs: &ControlInputs<'_>) -> ControlOutput {
         // Whether the car was running when this cycle began. The button is
@@ -221,6 +249,13 @@ impl Controller {
             }
         }
 
+        // 1b. Obstacle ahead: immediate cut, like brownout. The state machine
+        // keeps the first stop reason, so a brownout in the same cycle wins.
+        if self.obstacle_ahead(inputs) && self.sm.state() == RunState::Running {
+            self.wd.cut();
+            self.sm.handle(StateEvent::Stop(StopReason::Obstacle));
+        }
+
         // 2. Physical button. While running, the first LOW sample is a STOP
         // (fast path in `InputMapper`, no debounce wait). It is judged against
         // `was_running`, so a press landing in the brownout cycle is a STOP
@@ -232,6 +267,7 @@ impl Controller {
         let low_battery = inputs
             .battery_mv
             .is_some_and(|mv| mv < self.cfg.brownout_mv);
+        let obstacle = self.obstacle_ahead(inputs);
         let mut event = self
             .input
             .update(inputs.button_low, inputs.now_ms, was_running);
@@ -249,6 +285,8 @@ impl Controller {
                 Some(RefusalReason::CalibrationInvalid)
             } else if low_battery {
                 Some(RefusalReason::BatteryLow)
+            } else if obstacle {
+                Some(RefusalReason::ObstacleAhead)
             } else {
                 None
             };
@@ -362,6 +400,7 @@ impl Controller {
             last_cmd_seq: (self.has_cmd && self.sm.state() == RunState::Running)
                 .then_some(self.last_cmd_seq),
             battery_mv: inputs.battery_mv,
+            distance_mm: inputs.distance_mm,
         };
         self.seq = self.seq.wrapping_add(1);
 
@@ -501,6 +540,7 @@ mod tests {
                 button_low,
                 raw_sensors: &[],
                 battery_mv: Some(3900),
+                distance_mm: None,
                 command: None,
             })
         };
@@ -529,6 +569,7 @@ mod tests {
                 button_low,
                 raw_sensors: raw,
                 battery_mv: Some(3900),
+                distance_mm: None,
                 command: None,
             })
         };
@@ -596,6 +637,7 @@ mod tests {
             button_low,
             raw_sensors: &[0, 0, 0],
             battery_mv: Some(3900),
+            distance_mm: None,
             command,
         }
     }
@@ -686,6 +728,110 @@ mod tests {
         assert_eq!(out.duty, 0);
     }
 
+    /// Inputs with an ultrasonic reading; everything else as [`inputs`].
+    fn inputs_with_distance(
+        now_ms: u64,
+        button_low: bool,
+        command: Option<Command>,
+        distance_mm: Option<u16>,
+    ) -> ControlInputs<'static> {
+        ControlInputs {
+            distance_mm,
+            ..inputs(now_ms, button_low, command)
+        }
+    }
+
+    #[test]
+    fn obstacle_inside_threshold_cuts_running_car_at_once() {
+        let (mut c, t) = started();
+        c.step(&inputs(t, false, cmd(6, 1000)));
+        let near = Some(OBSTACLE_STOP_MM - 1);
+        let out = c.step(&inputs_with_distance(t + 50, false, cmd(7, 1000), near));
+        assert_eq!(out.state, RunState::Stopped);
+        assert_eq!(out.stop_reason, Some(StopReason::Obstacle));
+        assert_eq!((out.speed, out.duty), (0, 0));
+    }
+
+    #[test]
+    fn obstacle_at_threshold_does_not_cut() {
+        // The threshold is exclusive: a reading equal to it is not an obstacle.
+        let (mut c, t) = started();
+        let out = c.step(&inputs_with_distance(
+            t,
+            false,
+            cmd(6, 1000),
+            Some(OBSTACLE_STOP_MM),
+        ));
+        assert_eq!(out.state, RunState::Running);
+        assert_eq!(out.stop_reason, None);
+    }
+
+    #[test]
+    fn missing_echo_never_cuts() {
+        let (mut c, t) = started();
+        let out = c.step(&inputs_with_distance(t, false, cmd(6, 1000), None));
+        assert_eq!(out.state, RunState::Running);
+        assert_eq!(out.car_state.distance_mm, None);
+    }
+
+    #[test]
+    fn brownout_wins_over_obstacle_in_the_same_cycle() {
+        let (mut c, t) = started();
+        let mut i = inputs_with_distance(t, false, cmd(6, 1000), Some(100));
+        i.battery_mv = Some(3000);
+        let out = c.step(&i);
+        assert_eq!(out.stop_reason, Some(StopReason::Brownout));
+    }
+
+    #[test]
+    fn car_state_reports_distance() {
+        let (mut c, t) = started();
+        let out = c.step(&inputs_with_distance(t, false, cmd(6, 1000), Some(1234)));
+        assert_eq!(out.car_state.distance_mm, Some(1234));
+    }
+
+    #[test]
+    fn start_refused_with_obstacle_ahead() {
+        let mut c = calibrated(test_cfg(DUTY_MAX, 3));
+        let near = Some(100);
+        c.step(&inputs_with_distance(0, false, None, near));
+        c.step(&inputs_with_distance(50, false, None, near));
+        c.step(&inputs_with_distance(100, true, None, near));
+        c.step(&inputs_with_distance(150, true, None, near));
+        c.step(&inputs_with_distance(200, false, None, near));
+        let out = c.step(&inputs_with_distance(250, false, None, near));
+        assert_eq!(out.event, None);
+        assert_eq!(out.refused, Some(RefusalReason::ObstacleAhead));
+        assert_eq!((out.state, out.duty), (RunState::Idle, 0));
+    }
+
+    #[test]
+    fn start_accepted_once_obstacle_is_gone() {
+        let mut c = calibrated(test_cfg(DUTY_MAX, 3));
+        let near = Some(100);
+        c.step(&inputs_with_distance(0, false, None, near));
+        c.step(&inputs_with_distance(50, false, None, near));
+        c.step(&inputs_with_distance(100, true, None, near));
+        c.step(&inputs_with_distance(150, true, None, near));
+        c.step(&inputs_with_distance(200, false, None, near));
+        c.step(&inputs_with_distance(250, false, None, near)); // refused
+                                                               // Obstacle cleared (no echo): the next press starts the car.
+        c.step(&inputs_with_distance(300, true, None, None));
+        c.step(&inputs_with_distance(350, true, None, None));
+        c.step(&inputs_with_distance(400, false, None, None));
+        let out = c.step(&inputs_with_distance(450, false, None, None));
+        assert_eq!(out.event, Some(InputEvent::Start));
+        assert_eq!(out.state, RunState::Running);
+    }
+
+    #[test]
+    fn obstacle_stop_reason_is_reported_in_car_state() {
+        let (mut c, t) = started();
+        let out = c.step(&inputs_with_distance(t, false, None, Some(10)));
+        assert_eq!(out.car_state.stop_reason, Some(StopReason::Obstacle));
+        assert_eq!(out.car_state.state, RunState::Stopped);
+    }
+
     #[test]
     fn agent_stop_flag_stops() {
         let (mut c, t) = started();
@@ -760,6 +906,7 @@ mod tests {
                 button_low,
                 raw_sensors: &sensors,
                 battery_mv,
+                distance_mm: None,
                 command,
             });
             self.t += STEP_MS;
@@ -1354,6 +1501,7 @@ mod tests {
         assert_eq!(cfg.ramp_cycles, RAMP_CYCLES);
         assert_eq!(cfg.debounce_ms, DEBOUNCE_MS);
         assert_eq!(cfg.brownout_mv, BROWNOUT_MV);
+        assert_eq!(cfg.obstacle_stop_mm, OBSTACLE_STOP_MM);
         assert_eq!(cfg.throttle, ThrottleConfig::new());
         assert_eq!(cfg.throttle.accel_per_cycle, ACCEL_PER_CYCLE);
         assert_eq!(cfg.throttle.min_duty_permille, MIN_DUTY_PERMILLE);

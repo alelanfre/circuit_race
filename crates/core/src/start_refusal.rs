@@ -1,9 +1,10 @@
 //! Why the controller refused a START, for the serial log.
 //!
 //! [`crate::control::Controller::step`] refuses a debounced START press (from
-//! the input mapping layer) while the IR calibration is not valid or a
-//! measured battery is below the brownout threshold, and reports the reason
-//! in [`crate::control::ControlOutput::refused`], once per press.
+//! the input mapping layer) while the IR calibration is not valid, a measured
+//! battery is below the brownout threshold, or the ultrasonic sensor sees an
+//! obstacle closer than the stop threshold. It reports the reason in
+//! [`crate::control::ControlOutput::refused`], once per press.
 
 /// Why a START press was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,6 +13,8 @@ pub enum RefusalReason {
     CalibrationInvalid,
     /// A measured battery is below the brownout threshold.
     BatteryLow,
+    /// The ultrasonic sensor sees an obstacle closer than the stop threshold.
+    ObstacleAhead,
 }
 
 impl RefusalReason {
@@ -22,6 +25,7 @@ impl RefusalReason {
                 "calibration not valid, sweep the sensors over line and background"
             }
             Self::BatteryLow => "battery low",
+            Self::ObstacleAhead => "obstacle ahead, move the car away from the wall",
         }
     }
 }

@@ -52,9 +52,23 @@ Evolve a standard Tamiya Mini 4WD chassis into a platform that hosts the full in
 
 - Front-facing infrared line sensor array: start with 3 TCRT5000-class sensors on the printed bumper (5 if space allows; each is ~6x6mm, five fit in under 4cm).
 - Sensor pins: GPIO4 (left), GPIO5 (center), GPIO6 (right), all on ADC1. GPIO1 and GPIO2 are reserved for the 5-sensor bumper. See [pins.md](pins.md).
-- Front HC-SR04 ultrasonic for wall detection (the Christmas-crash problem): trigger on GPIO14, echo on GPIO15, both digital pins. 5V module powered from the logic rail; the echo line is divided to 3.3V with a resistive divider (e.g. 1k/2k) before the ESP32-S3 input. Detection range ~2 cm to 4 m, enough to brake before impact at Mini 4WD speeds. Firmware driver TBD (Milestone 5).
+- Front HC-SR04 ultrasonic for wall detection (the Christmas-crash problem): trigger on GPIO14, echo on GPIO15, both digital pins. 5V module powered from the logic rail; the echo line is divided to 3.3V with a resistive divider (e.g. 1k/2k) before the ESP32-S3 input. Measured range 2 cm to 2 m (firmware cap, see SOFTWARE.md "Ultrasonic"). Driver and obstacle stop are in the firmware and core; mounting below.
 - Optional: ToF sensor (VL53L0X) as alternative to the HC-SR04 if I2C bandwidth allows.
 - Optional: wheel encoders on the rear axle for odometry.
+
+#### Ultrasonic mounting (decided)
+
+The HC-SR04 is about 45 x 20 x 15 mm, so it is not a surface-mount part: it needs a pocket in the printed bumper. Position chosen for the wall-crash guard:
+
+- **Where:** front nose, centered on the car's longitudinal axis. A centered, straight-ahead beam has no steering bias and sees the wall the car is actually driving into.
+- **Orientation:** module plane vertical, the two transducer cans pointing straight forward, no tilt. The 45 mm length runs across the car, the 20 mm height is vertical. Tilting down makes the floor echo; tilting up misses walls.
+- **Height:** transducer axis about 15 to 25 mm above the track, above the IR sensor row. Below that the beam skims the floor and track markings; above it the body roof and the wall base may be missed.
+- **Protrusion:** the transducer faces should be the front-most part of the car (flush with the nose or up to about 2 mm proud). The distance is measured from the sensor face, so a recessed sensor reads longer than the nose: add the recess depth to `OBSTACLE_STOP_MM` if you cannot make it flush.
+- **Clear cone:** the beam is about +/-15 degrees. Keep wires, plate edges and tape out of that cone in front of the transducers, and route the cable back along the chassis channel. Do not cover the transducers with foam or tape, and keep the bumper wall in front of them thin (about 1 mm of PETG, two perimeters), or the echo gets weaker.
+- **Printing:** a pocket of about 46 x 21 mm behind the front wall for the PCB and two holes of about 17 mm for the transducer cans. The sizes are nominal: check them against the real module before printing.
+- **Limit to know:** the cone is narrow, so a wall hit at a steep angle (cornering into a wall) can reflect the echo away and the sensor reads no obstacle. The guard covers head-on hits; a side-on approach needs the agent or a second sensor.
+
+Weight is about 8 to 9 g with the module, inside the 150 g budget.
 
 ### Layer 6: Actuation outputs
 
@@ -77,3 +91,4 @@ Evolve a standard Tamiya Mini 4WD chassis into a platform that hosts the full in
 - [x] Radio: ESP32-S3 built-in WiFi - decided for v0.
 - [ ] 3 vs 5 IR sensors on the front bumper.
 - [x] Front obstacle sensor: HC-SR04 ultrasonic chosen over ToF for v1 - decided.
+- [x] Ultrasonic mounting: front nose, centered, horizontal, transducers 15-25 mm above the track - decided (see Layer 5).

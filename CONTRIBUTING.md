@@ -88,14 +88,14 @@ bash (Linux, macOS, Git Bash):
 
 ```bash
 curl http://127.0.0.1:8080/health
-curl -X POST http://127.0.0.1:8080/v1/decide -H "Content-Type: application/json" -d '{"version":2,"car_id":7,"seq":42,"uptime_ms":12345,"state":"running","stop_reason":null,"watchdog":"fresh","calibrated":true,"line_position":-250,"sensors":[0,120,900,40,0],"sensor_count":5,"speed":600,"last_cmd_seq":41,"battery_mv":3900}'
+curl -X POST http://127.0.0.1:8080/v1/decide -H "Content-Type: application/json" -d '{"version":3,"car_id":7,"seq":42,"uptime_ms":12345,"state":"running","stop_reason":null,"watchdog":"fresh","calibrated":true,"line_position":-250,"sensors":[0,120,900,40,0],"sensor_count":5,"speed":600,"last_cmd_seq":41,"battery_mv":3900,"distance_mm":1250}'
 ```
 
 Windows PowerShell 5.1 (there `curl` is an alias for `Invoke-WebRequest`, so use `curl.exe` or `Invoke-RestMethod`):
 
 ```powershell
 curl.exe http://127.0.0.1:8080/health
-Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/v1/decide -ContentType 'application/json' -Body '{"version":2,"car_id":7,"seq":42,"uptime_ms":12345,"state":"running","stop_reason":null,"watchdog":"fresh","calibrated":true,"line_position":-250,"sensors":[0,120,900,40,0],"sensor_count":5,"speed":600,"last_cmd_seq":41,"battery_mv":3900}'
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/v1/decide -ContentType 'application/json' -Body '{"version":3,"car_id":7,"seq":42,"uptime_ms":12345,"state":"running","stop_reason":null,"watchdog":"fresh","calibrated":true,"line_position":-250,"sensors":[0,120,900,40,0],"sensor_count":5,"speed":600,"last_cmd_seq":41,"battery_mv":3900,"distance_mm":1250}'
 ```
 
 Expected response: `{"seq":42,"speed":800,"flags":0}` (position -250 is inside the center band).

@@ -1,7 +1,10 @@
 //! esp-hal implementations of the `circuit_race_core::traits` hardware traits.
 
 use circuit_race_core::battery::{battery_mv_from_pin_samples, BATTERY_SAMPLES};
-use circuit_race_core::traits::{BatteryMonitor, Clock, InputPin, LineSensor, MotorOutput};
+use circuit_race_core::traits::{
+    BatteryMonitor, Clock, DistanceSensor, InputPin, LineSensor, MotorOutput,
+};
+use circuit_race_core::ultrasonic::{distance_mm_from_echo_us, ECHO_TIMEOUT_US};
 use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcConfig, AdcPin, Attenuation};
 use esp_hal::delay::Delay;
 use esp_hal::gpio::interconnect::PeripheralOutput;
@@ -9,7 +12,9 @@ use esp_hal::gpio::{DriveMode, Input, InputConfig, Level, Output, OutputConfig, 
 use esp_hal::ledc::channel::{self, ChannelHW, ChannelIFace};
 use esp_hal::ledc::timer::{self, TimerIFace};
 use esp_hal::ledc::{LSGlobalClkSource, Ledc, LowSpeed};
-use esp_hal::peripherals::{ADC1, GPIO11, GPIO12, GPIO13, GPIO4, GPIO5, GPIO6, GPIO7};
+use esp_hal::peripherals::{
+    ADC1, GPIO11, GPIO12, GPIO13, GPIO14, GPIO15, GPIO4, GPIO5, GPIO6, GPIO7,
+};
 use esp_hal::time::{Instant, Rate};
 use esp_hal::Blocking;
 
@@ -299,6 +304,81 @@ impl BatteryMonitor for AnalogInputs<'_> {
             *s = self.adc.read_blocking(pin);
         }
         battery_mv_from_pin_samples(samples)
+    }
+}
+
+/// Trigger pulse width (us) the HC-SR04 needs: at least 10 us high.
+pub const ULTRASONIC_TRIGGER_US: u32 = 10;
+
+/// Longest wait (us) for the echo to go high after the trigger. The module
+/// starts its echo after the 8-cycle burst, a few hundred us after the
+/// trigger; 1 ms is a generous limit. Missing it means no module (or a dead
+/// one), so the reading is `None`.
+pub const ULTRASONIC_RISE_TIMEOUT_US: u64 = 1_000;
+
+/// Microseconds since boot from the esp-hal system timer (same time base as
+/// [`SystemClock`]). Used for the echo pulse measurement.
+fn now_us() -> u64 {
+    Instant::now().duration_since_epoch().as_micros()
+}
+
+/// HC-SR04 front distance sensor: trigger on GPIO14, echo on GPIO15 (through
+/// the 1k/2k divider, so the pin sees at most ~3.3 V).
+///
+/// One reading is a blocking measurement: trigger, then time the echo high
+/// pulse with the system timer. It never waits longer than
+/// `ULTRASONIC_RISE_TIMEOUT_US` + `ECHO_TIMEOUT_US` (about 13 ms), so it fits
+/// in the 50 ms control cycle next to the other work, see
+/// `crates/core/src/ultrasonic.rs` for why the range is capped at 2 m.
+pub struct Ultrasonic<'a> {
+    trig: Output<'a>,
+    echo: Input<'a>,
+    delay: Delay,
+}
+
+impl<'a> Ultrasonic<'a> {
+    /// Configure the trigger as a low output and the echo as an input with a
+    /// pull-down: with the module unplugged the echo reads low (no echo), not
+    /// a random high pulse.
+    pub fn new(trig: GPIO14<'a>, echo: GPIO15<'a>) -> Self {
+        Self {
+            trig: Output::new(trig, Level::Low, OutputConfig::default()),
+            echo: Input::new(echo, InputConfig::default().with_pull(Pull::Down)),
+            delay: Delay::new(),
+        }
+    }
+
+    /// High time (us) of the echo pulse of one trigger, or `None` when the
+    /// echo does not rise in time or does not fall within `ECHO_TIMEOUT_US`
+    /// (no obstacle in range).
+    fn echo_pulse_us(&mut self) -> Option<u32> {
+        self.trig.set_low();
+        self.delay.delay_micros(2);
+        self.trig.set_high();
+        self.delay.delay_micros(ULTRASONIC_TRIGGER_US);
+        self.trig.set_low();
+
+        let triggered_at = now_us();
+        while self.echo.is_low() {
+            if now_us() - triggered_at > ULTRASONIC_RISE_TIMEOUT_US {
+                return None;
+            }
+        }
+        let rise = now_us();
+        while self.echo.is_high() {
+            if now_us() - rise > u64::from(ECHO_TIMEOUT_US) {
+                return None;
+            }
+        }
+        let fall = now_us();
+        u32::try_from(fall - rise).ok()
+    }
+}
+
+impl DistanceSensor for Ultrasonic<'_> {
+    fn read_mm(&mut self) -> Option<u16> {
+        let echo_us = self.echo_pulse_us()?;
+        distance_mm_from_echo_us(echo_us)
     }
 }
 

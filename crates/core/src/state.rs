@@ -21,8 +21,8 @@ pub enum RunState {
 }
 
 /// Why the car entered [`RunState::Stopped`]. Sent to the agent in
-/// `CarState::stop_reason` as `"button"`, `"agent_stop"`, `"agent_timeout"`
-/// or `"brownout"`.
+/// `CarState::stop_reason` as `"button"`, `"agent_stop"`, `"agent_timeout"`,
+/// `"brownout"` or `"obstacle"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
@@ -34,6 +34,8 @@ pub enum StopReason {
     AgentTimeout,
     /// Logic rail below the brownout threshold.
     Brownout,
+    /// Ultrasonic reading closer than the obstacle threshold while running.
+    Obstacle,
 }
 
 /// Inputs to the state machine.

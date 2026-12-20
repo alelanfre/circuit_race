@@ -404,6 +404,7 @@ fn stop_reason_name(reason: StopReason) -> &'static str {
         StopReason::AgentStop => "agent_stop",
         StopReason::AgentTimeout => "agent_timeout",
         StopReason::Brownout => "brownout",
+        StopReason::Obstacle => "obstacle",
     }
 }
 
