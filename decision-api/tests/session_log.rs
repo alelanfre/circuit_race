@@ -68,7 +68,7 @@ async fn enabled_log_writes_valid_json_without_the_token() {
     let log = Arc::new(SessionLog::open(&path).unwrap());
     let app = decision_api::app_with_config(decision_api::AppConfig {
         token: Some(TEST_TOKEN.into()),
-        session_log: Some(log),
+        session_log: Some(Arc::clone(&log)),
     })
     .0;
     let auth = format!("Bearer {TEST_TOKEN}");
@@ -81,6 +81,7 @@ async fn enabled_log_writes_valid_json_without_the_token() {
         assert_eq!(cmd.speed, 800);
     }
 
+    log.flush();
     let text = std::fs::read_to_string(&path).unwrap();
     let _ = std::fs::remove_file(&path);
     assert!(
