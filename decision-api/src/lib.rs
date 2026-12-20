@@ -2,7 +2,7 @@
 //!
 //! Routes:
 //! - `POST /v1/decide`: body `CarState` JSON, response `Command` JSON.
-//! - `GET /health`: liveness probe, returns `ok`.
+//! - `GET /health`: liveness probe, returns `{"status":"ok",...}` JSON.
 //!
 //! Optional car token: when the router is built with a token
 //! ([`AppConfig::token`], from `DECISION_API_TOKEN` in the binary), every
@@ -453,8 +453,17 @@ fn update_streak(lost: &mut LostStreak, state: &CarState, now: Instant) -> Snaps
     }
 }
 
-async fn health() -> &'static str {
-    "ok"
+/// Liveness probe. Also reports the session-log records not written so far
+/// (0 when the log is off), so silent log loss shows up in monitoring.
+async fn health(State(app): State<AppState>) -> Json<serde_json::Value> {
+    let session_log_dropped = app
+        .session_log
+        .as_ref()
+        .map_or(0, |log| log.dropped_records());
+    Json(serde_json::json!({
+        "status": "ok",
+        "session_log_dropped": session_log_dropped,
+    }))
 }
 
 async fn decide(

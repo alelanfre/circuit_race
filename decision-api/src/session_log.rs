@@ -22,7 +22,9 @@ use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use circuit_race_core::protocol::{
@@ -186,16 +188,112 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-struct Inner {
-    writer: BufWriter<Box<dyn Write + Send>>,
-    last_warn: Option<Instant>,
+/// Largest session log file the writer appends to, in bytes (256 MiB). At
+/// roughly 500 bytes per record and 20 Hz, that is more than an hour of one
+/// car. Past it the writer stops and warns once; the file is never rotated
+/// or truncated, so recorded data is not overwritten.
+pub const MAX_LOG_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Records queued between the request path and the writer thread (about 50 s
+/// of one car at 20 Hz). A full queue drops the record and counts it, so a
+/// slow disk never delays an answer.
+const QUEUE_CAPACITY: usize = 1024;
+
+/// What the request path hands to the writer thread.
+enum Message {
+    Record(Box<SessionRecord>),
+    /// Acknowledged once every record queued before it has been written.
+    Flush(mpsc::SyncSender<()>),
 }
 
-/// Append-only JSON Lines writer for session records. Shared behind an
-/// `Arc` in the router state; [`SessionLog::record`] is fail-open.
+/// Writer-thread state: the sink, the byte budget and the warn throttle.
+struct Writer {
+    sink: BufWriter<Box<dyn Write + Send>>,
+    /// Bytes in the file so far (the existing length when appending).
+    bytes: u64,
+    max_bytes: u64,
+    /// The size cap was reached: nothing more is written.
+    capped: bool,
+    last_warn: Option<Instant>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl Writer {
+    /// Serialize and write one record as a JSON line, flushed at once.
+    fn write_line(&mut self, record: &SessionRecord) {
+        let line = match serde_json::to_string(record) {
+            Ok(line) => line,
+            Err(err) => {
+                self.fail(&err);
+                return;
+            }
+        };
+        let len = line.len() as u64 + 1;
+        if self.capped || self.bytes.saturating_add(len) > self.max_bytes {
+            if !self.capped {
+                self.capped = true;
+                tracing::warn!(
+                    max_bytes = self.max_bytes,
+                    "session log reached its size cap; further records are not written"
+                );
+            }
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let result = self
+            .sink
+            .write_all(line.as_bytes())
+            .and_then(|()| self.sink.write_all(b"\n"))
+            .and_then(|()| self.sink.flush());
+        match result {
+            Ok(()) => self.bytes += len,
+            Err(err) => self.fail(&err),
+        }
+    }
+
+    /// Count a dropped record and warn about it at most once per
+    /// [`WARN_INTERVAL`].
+    fn fail(&mut self, err: &dyn std::fmt::Display) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+        if self
+            .last_warn
+            .is_some_and(|t| now.duration_since(t) < WARN_INTERVAL)
+        {
+            return;
+        }
+        self.last_warn = Some(now);
+        tracing::warn!(
+            %err,
+            "session log write failed; decisions continue without recording \
+             (repeats within 60 s suppressed)"
+        );
+    }
+}
+
+/// Writer thread body: owns the sink and exits once every sender is gone.
+fn run_writer(rx: mpsc::Receiver<Message>, mut writer: Writer) {
+    for message in rx {
+        match message {
+            Message::Record(record) => writer.write_line(&record),
+            Message::Flush(ack) => {
+                // The receiver may have gone away; nothing else to do then.
+                let _ = ack.send(());
+            }
+        }
+    }
+}
+
+/// Append-only JSON Lines writer for session records. Records are queued to
+/// a dedicated writer thread, so [`SessionLog::record`] never blocks on the
+/// disk: a full queue drops the record instead. Shared behind an `Arc` in
+/// the router state; [`SessionLog::record`] is fail-open.
 pub struct SessionLog {
     path: Option<PathBuf>,
-    inner: Mutex<Inner>,
+    tx: mpsc::SyncSender<Message>,
+    /// Records not written: queue full, write or serialization failure, or
+    /// past the size cap. Exposed through [`SessionLog::dropped_records`].
+    dropped: Arc<AtomicU64>,
 }
 
 impl SessionLog {
@@ -205,25 +303,47 @@ impl SessionLog {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
         let file = OpenOptions::new().create(true).append(true).open(path)?;
-        Ok(Self {
-            path: Some(path.to_path_buf()),
-            inner: Mutex::new(Inner {
-                writer: BufWriter::new(Box::new(file)),
-                last_warn: None,
-            }),
-        })
+        let bytes = file.metadata()?.len();
+        Self::spawn(
+            Some(path.to_path_buf()),
+            Box::new(file),
+            bytes,
+            MAX_LOG_BYTES,
+        )
+    }
+
+    fn spawn(
+        path: Option<PathBuf>,
+        sink: Box<dyn Write + Send>,
+        bytes: u64,
+        max_bytes: u64,
+    ) -> io::Result<Self> {
+        let dropped = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let writer = Writer {
+            sink: BufWriter::new(sink),
+            bytes,
+            max_bytes,
+            capped: false,
+            last_warn: None,
+            dropped: Arc::clone(&dropped),
+        };
+        thread::Builder::new()
+            .name("session-log".into())
+            .spawn(move || run_writer(rx, writer))?;
+        Ok(Self { path, tx, dropped })
     }
 
     /// A log writing to an arbitrary sink (tests: in-memory or failing).
     #[cfg(test)]
     pub(crate) fn from_writer(writer: impl Write + Send + 'static) -> Self {
-        Self {
-            path: None,
-            inner: Mutex::new(Inner {
-                writer: BufWriter::new(Box::new(writer)),
-                last_warn: None,
-            }),
-        }
+        Self::from_writer_with_limit(writer, MAX_LOG_BYTES)
+    }
+
+    /// Like [`SessionLog::from_writer`], with a small byte cap (tests).
+    #[cfg(test)]
+    pub(crate) fn from_writer_with_limit(writer: impl Write + Send + 'static, max: u64) -> Self {
+        Self::spawn(None, Box::new(writer), 0, max).expect("spawn session log writer")
     }
 
     /// Path being appended to, when opened from a file.
@@ -231,11 +351,25 @@ impl SessionLog {
         self.path.as_deref()
     }
 
-    /// Record one decision, timestamped now. Never fails the caller: any
-    /// serialization or write error is warned about (rate-limited) and
-    /// swallowed.
+    /// Number of records not written so far (see the `dropped` field).
+    pub fn dropped_records(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Block until every record queued so far is written. For tests and
+    /// orderly shutdown only: never call it on the request path.
+    pub fn flush(&self) {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if self.tx.send(Message::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+    }
+
+    /// Record one decision, timestamped now. Never blocks and never fails
+    /// the caller: a full queue or a dead writer drops the record and counts
+    /// it.
     pub fn record(&self, state: &CarState, cmd: &Command, params: &PolicyParams, lost_streak: u16) {
-        self.write_record(&SessionRecord::new(
+        self.send(SessionRecord::new(
             now_unix_ms(),
             state,
             cmd,
@@ -244,32 +378,16 @@ impl SessionLog {
         ));
     }
 
-    /// Write one already-built record as a JSON line, flushed at once.
+    /// Queue one already-built record for the writer thread. Non-blocking;
+    /// see [`SessionLog::record`].
     pub fn write_record(&self, record: &SessionRecord) {
-        let line = match serde_json::to_string(record) {
-            Ok(line) => line,
-            Err(err) => {
-                self.warn(&err);
-                return;
-            }
-        };
-        // A poisoned lock only means another request panicked mid-write;
-        // the writer is still usable, so keep going like the other locks
-        // in the router.
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let result = inner
-            .writer
-            .write_all(line.as_bytes())
-            .and_then(|()| inner.writer.write_all(b"\n"))
-            .and_then(|()| inner.writer.flush());
-        if let Err(err) = result {
-            warn_locked(&mut inner, &err);
-        }
+        self.send(record.clone());
     }
 
-    fn warn(&self, err: &dyn std::fmt::Display) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        warn_locked(&mut inner, err);
+    fn send(&self, record: SessionRecord) {
+        if self.tx.try_send(Message::Record(Box::new(record))).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -279,23 +397,6 @@ impl std::fmt::Debug for SessionLog {
             .field("path", &self.path)
             .finish_non_exhaustive()
     }
-}
-
-/// Warn about a log failure at most once per [`WARN_INTERVAL`].
-fn warn_locked(inner: &mut Inner, err: &dyn std::fmt::Display) {
-    let now = Instant::now();
-    if inner
-        .last_warn
-        .is_some_and(|t| now.duration_since(t) < WARN_INTERVAL)
-    {
-        return;
-    }
-    inner.last_warn = Some(now);
-    tracing::warn!(
-        %err,
-        "session log write failed; decisions continue without recording \
-         (repeats within 60 s suppressed)"
-    );
 }
 
 /// Gap statistics between successive snapshots of one car.
@@ -626,7 +727,7 @@ pub fn format_summary(summary: &SessionSummary) -> String {
 mod tests {
     use super::*;
     use std::io::Cursor;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     fn state() -> CarState {
         CarState {
@@ -704,6 +805,7 @@ mod tests {
         let log = SessionLog::from_writer(SharedSink(Arc::clone(&sink)));
         log.record(&state(), &cmd(), &PolicyParams::default(), 0);
         log.record(&state(), &cmd(), &PolicyParams::default(), 1);
+        log.flush();
         let bytes = sink.lock().unwrap().clone();
         let text = String::from_utf8(bytes).unwrap();
         assert_eq!(text.lines().count(), 2);
@@ -711,6 +813,92 @@ mod tests {
             let record: SessionRecord = serde_json::from_str(line).unwrap();
             assert_eq!(record.car_id, 7);
         }
+    }
+
+    /// In-memory sink whose contents the test can read back.
+    #[derive(Clone, Default)]
+    struct MemSink(Arc<Mutex<Vec<u8>>>);
+
+    impl MemSink {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    impl Write for MemSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn failed_writes_are_counted() {
+        let log = SessionLog::from_writer(FailingWriter);
+        for _ in 0..3 {
+            log.record(&state(), &cmd(), &PolicyParams::default(), 0);
+        }
+        log.flush();
+        assert_eq!(log.dropped_records(), 3);
+    }
+
+    #[test]
+    fn size_cap_stops_writing_and_counts_the_rest() {
+        let record = SessionRecord::new(
+            1_700_000_000_000,
+            &state(),
+            &cmd(),
+            &PolicyParams::default(),
+            0,
+        );
+        // Room for exactly two lines (each with its newline).
+        let line_len = serde_json::to_string(&record).unwrap().len() as u64 + 1;
+        let sink = MemSink::default();
+        let log = SessionLog::from_writer_with_limit(sink.clone(), 2 * line_len);
+        for _ in 0..5 {
+            log.write_record(&record);
+        }
+        log.flush();
+        assert_eq!(sink.text().lines().count(), 2);
+        assert_eq!(log.dropped_records(), 3);
+    }
+
+    #[test]
+    fn record_never_blocks_when_the_queue_is_full() {
+        /// Sink whose writes wait until the test releases the gate.
+        struct GatedSink(Arc<Mutex<()>>);
+
+        impl Write for GatedSink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let _open = self.0.lock().unwrap();
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().unwrap();
+        let log = SessionLog::from_writer(GatedSink(Arc::clone(&gate)));
+        // The stalled writer holds at most one record; the queue holds
+        // QUEUE_CAPACITY more. Everything beyond that must be dropped.
+        let total = QUEUE_CAPACITY + 100;
+        let started = Instant::now();
+        for _ in 0..total {
+            log.record(&state(), &cmd(), &PolicyParams::default(), 0);
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "record blocked on a full queue"
+        );
+        assert!(log.dropped_records() >= 99, "{}", log.dropped_records());
+        drop(held);
     }
 
     #[test]

@@ -149,6 +149,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             decision_api::SESSION_LOG_ENV
         );
     }
+    let shutdown_log = session_log.clone();
     let (router, params, telemetry) =
         decision_api::app_with_config(decision_api::AppConfig { token, session_log });
     match StrategistConfig::from_env() {
@@ -166,6 +167,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    // Write the records still queued for the session-log thread before exit.
+    if let Some(log) = shutdown_log {
+        log.flush();
+    }
     Ok(())
 }
 

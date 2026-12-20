@@ -73,7 +73,9 @@ fn state_json(mutate: impl FnOnce(&mut CarState)) -> String {
 async fn health_is_ok() {
     let (status, body) = send(Request::get("/health").body(Body::empty()).unwrap()).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, b"ok");
+    let health: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["session_log_dropped"], 0);
 }
 
 #[tokio::test]
@@ -611,7 +613,8 @@ async fn token_configured_health_stays_open() {
     let req = Request::get("/health").body(Body::empty()).unwrap();
     let (status, body) = send_to(app_with_token(), req).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, b"ok");
+    let health: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(health["status"], "ok");
 }
 
 #[tokio::test]

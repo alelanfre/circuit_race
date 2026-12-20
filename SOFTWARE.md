@@ -335,7 +335,11 @@ Cost note: `perplexity/sonar` is a web-search model billed per request; at one c
 Opt-in, off by default: set `DECISION_API_SESSION_LOG` to a file path and
 the Decision API appends one JSON Lines record per decision to it
 (`decision-api/src/session_log.rs`). Unset or blank creates no file and
-changes nothing. Each record (`log_version: 1`) carries the arrival time
+changes nothing. Records are written by a dedicated thread through a bounded
+queue, so a request never waits for the disk: a full queue, a failed write or
+a file past the 256 MiB cap (`MAX_LOG_BYTES`; the writer then stops and warns
+once) drops the record and counts it, visible as `session_log_dropped` in
+`GET /health`. Each record (`log_version: 1`) carries the arrival time
 (`ts_unix_ms`, wall clock of the API host), the snapshot fields that matter
 for tuning (`car_id`, `seq`, `uptime_ms`, `state`, `stop_reason`,
 `watchdog`, `calibrated`, `line_position`, `sensors`, `sensor_count`,
